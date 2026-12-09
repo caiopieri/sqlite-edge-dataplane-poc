@@ -212,7 +212,7 @@ Relato honesto dos limites reais observados durante a execução:
 
 ### Etapa 7 — Réplica Quente Síncrona (TCP) + Upload Assíncrono ao S3 (`RPO = 0` em `< 50 ms`)
 
-- **Implementação:** [stage7_hot_standby.rs](file:///home/antigravity/caiopieri/sqlite-edge-dataplane-poc/src/stage7_hot_standby.rs), [hot_standby_node.rs](file:///home/antigravity/caiopieri/sqlite-edge-dataplane-poc/src/bin/hot_standby_node.rs), [hot_edge_router.rs](file:///home/antigravity/caiopieri/sqlite-edge-dataplane-poc/src/bin/hot_edge_router.rs)
+- **Implementação:** [`src/stage7_hot_standby.rs`](src/stage7_hot_standby.rs), [`src/bin/hot_standby_node.rs`](src/bin/hot_standby_node.rs), [`src/bin/hot_edge_router.rs`](src/bin/hot_edge_router.rs)
 - **O que foi feito:**
   1. `Node A` (primário) envia os frames WAL commitados via TCP (`TCP_NODELAY`) para o `Node B` (*Hot Standby*), aguardando o ACK síncrono da réplica na LAN antes de confirmar o `COMMIT` HTTP ao cliente.
   2. Em paralelo e sem bloquear a requisição, uma fila em background no primário/novo primário comprime com `zstd`, cifra com `ChaCha20-Poly1305` e grava os segmentos WAL no MinIO S3 (`PutMode::Create`).
@@ -227,7 +227,7 @@ Relato honesto dos limites reais observados durante a execução:
 
 ### Etapa 8 — Compaction Automática, *Time Travel* (PITR) e *Branching* Instantâneo
 
-- **Implementação:** [stage8_pitr_branch.rs](file:///home/antigravity/caiopieri/sqlite-edge-dataplane-poc/src/stage8_pitr_branch.rs) (`restore_database_at_seq`, worker de compaction e `BranchManifest`)
+- **Implementação:** [`src/stage8_pitr_branch.rs`](src/stage8_pitr_branch.rs) (`restore_database_at_seq`, worker de compaction e `BranchManifest`)
 - **O que foi feito:**
   1. Geramos **200 segmentos WAL** sequenciais pequenos (`145.325 B` no total) para `tenant_id = 42` no MinIO S3.
   2. Medimos `restore_database` aplicando snapshot + 200 WALs versus após o *worker* de compaction consolidar tudo em um único objeto base comprimido/cifrado (`compacted-snap-seq-0000000200.db.zst.enc`, `1.432 B`).
@@ -242,7 +242,7 @@ Relato honesto dos limites reais observados durante a execução:
 
 ### Etapa 9 — Busca Vetorial (RAG) + Fila Durável / Cron no mesmo SQLite Actor
 
-- **Implementação:** [stage9_rag_queue.rs](file:///home/antigravity/caiopieri/sqlite-edge-dataplane-poc/src/stage9_rag_queue.rs), [queue_node.rs](file:///home/antigravity/caiopieri/sqlite-edge-dataplane-poc/src/bin/queue_node.rs)
+- **Implementação:** [`src/stage9_rag_queue.rs`](src/stage9_rag_queue.rs), [`src/bin/queue_node.rs`](src/bin/queue_node.rs)
 - **O que foi feito:**
   1. **RAG Embutido:** Armazenamos **`10.000` vetores (`384` dimensões `f32`)** distribuídos em `10` categorias dentro do próprio SQLite e executamos `200` buscas Top-5 com filtro SQL `WHERE category = ?1` comparando: scan SQLite escalar, scan SQLite com SIMD AVX2+FMA, e índice quente em RAM sincronizado dentro do SQLite Actor com AVX2+FMA.
   2. **Fila Durável (`5.000` jobs):** Enfileiramos `5.000` jobs em WAL (incluindo `20` *poison jobs* que vão para *dead-letter* após atingir max retries com *backoff* exponencial `10 ms → 20 ms`), executamos `kill -9` + `rm -rf` no `Node A` após `1.632` conclusões e subimos o `Node B` recuperando o banco do MinIO S3 para drenar todo o restante.
@@ -258,7 +258,7 @@ Relato honesto dos limites reais observados durante a execução:
 
 ### Etapa 10 — Proxy Borda com Cloudflare `pingora` + *Rate Limiter* em RAM + Swap Dinâmico
 
-- **Implementação:** [stage10_pingora.rs](file:///home/antigravity/caiopieri/sqlite-edge-dataplane-poc/src/stage10_pingora.rs), [pingora_edge.rs](file:///home/antigravity/caiopieri/sqlite-edge-dataplane-poc/src/bin/pingora_edge.rs)
+- **Implementação:** [`src/stage10_pingora.rs`](src/stage10_pingora.rs), [`src/bin/pingora_edge.rs`](src/bin/pingora_edge.rs)
 - **O que foi feito:**
   1. Subimos um proxy real Cloudflare **`pingora 0.8.1`** (`http_proxy_service` com `2` workers, `PingoraRouteTable` de `100.000` domínios em `Arc<ArcSwap<...>>` e `pingora_limits::rate::Rate` com `max_rps = 150` por tenant).
   2. Medimos a latência adicionada pelo proxy (`direct` vs. `pingora`), e disparamos tráfego concorrente misto de **8 tenants normais (~33 req/s)** simultaneamente a **1 tenant abusivo (6 tasks em rajada máxima)** enquanto executamos um **swap atômico em voo `Backend A → Backend B`** via `/swap`.
