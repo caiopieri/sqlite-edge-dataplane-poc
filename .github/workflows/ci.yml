@@ -1,0 +1,108 @@
+name: Rust PoC Suite (Stages 1-6 + S3/MinIO)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust-poc-suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect runner hardware & CPU flags (PKU/OSPKE)
+        run: |
+          uname -a
+          nproc
+          free -h
+          ulimit -a
+          grep -m1 -oE 'pku|ospke' /proc/cpuinfo || echo "NO_PKU_ON_RUNNER"
+
+      - name: Setup Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build all targets in --release
+        run: cargo build --release --all-targets
+
+      - name: Start S3-compatible container (MinIO / RustFS) & verify PutMode::Create
+        id: s3
+        run: |
+          if bash scripts/start_minio.sh; then
+            echo "S3_ENDPOINT=http://127.0.0.1:9000" >> "$GITHUB_ENV"
+            echo "S3_BUCKET=poc-wal" >> "$GITHUB_ENV"
+            echo "S3_REGION=us-east-1" >> "$GITHUB_ENV"
+            echo "S3_ACCESS_KEY=minioadmin" >> "$GITHUB_ENV"
+            echo "S3_SECRET_KEY=minioadmin" >> "$GITHUB_ENV"
+            if ./target/release/poc_runner --init-s3-check \
+              --s3-endpoint "http://127.0.0.1:9000" \
+              --s3-bucket "poc-wal" \
+              --s3-access-key "minioadmin" \
+              --s3-secret-key "minioadmin"; then
+              echo "s3_ok=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "s3_ok=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "s3_ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fallback cleanly if S3 container did not pass PutMode::Create
+        if: steps.s3.outputs.s3_ok != 'true'
+        run: |
+          echo "Falling back to object_store::local::LocalFileSystem"
+          echo "S3_ENDPOINT=" >> "$GITHUB_ENV"
+
+      - name: Run cargo test --release
+        run: cargo test --release -- --nocapture --test-threads=1
+
+      - name: Run complete 6-stage PoC benchmark suite (--release)
+        run: |
+          if [ "${{ steps.s3.outputs.s3_ok }}" = "true" ]; then
+            ./target/release/poc_runner --all \
+              --s3-endpoint "$S3_ENDPOINT" \
+              --s3-bucket "$S3_BUCKET" \
+              --s3-access-key "$S3_ACCESS_KEY" \
+              --s3-secret-key "$S3_SECRET_KEY" \
+              --output-json artifacts/ci_results.json \
+              --metering-jsonl artifacts/metering.jsonl \
+              --report-md artifacts/ci_report.md
+          else
+            ./target/release/poc_runner --all \
+              --local-store /tmp/sqlite_edge_poc_work/local_object_store \
+              --output-json artifacts/ci_results.json \
+              --metering-jsonl artifacts/metering.jsonl \
+              --report-md artifacts/ci_report.md
+          fi
+
+      - name: Publish PoC report to GitHub Job Summary
+        if: always()
+        run: |
+          if [ -f artifacts/ci_report.md ]; then
+            cat artifacts/ci_report.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "ci_report.md was not generated." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload CI results and metering artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: poc-ci-results
+          path: |
+            artifacts/ci_results.json
+            artifacts/metering.jsonl
+            artifacts/ci_report.md
+          if-no-files-found: ignore
+
+      - name: Cleanup S3 container
+        if: always()
+        run: docker rm -f poc-minio >/dev/null 2>&1 || true

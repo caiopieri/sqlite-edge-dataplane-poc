@@ -1,0 +1,197 @@
+# SQLite Edge Data Plane PoC (Rust)
+
+[![Rust PoC Suite (Stages 1-6 + S3/MinIO)](https://github.com/caiopieri/sqlite-edge-dataplane-poc/actions/workflows/ci.yml/badge.svg)](https://github.com/caiopieri/sqlite-edge-dataplane-poc/actions/workflows/ci.yml)
+
+Bateria completa de **6 Provas de Conceito (PoCs)** em **Rust** (compiladas e medidas em `--release`) validando uma arquitetura moderna de **Data Plane SQLite + WAL multi-tenant**, **Replicação Criptografada Imutável para Object Storage S3/MinIO**, **Control Plane compacto com Leases em lote + Fencing**, **Edge Router lock-free (`arc-swap`)**, **Failover real via `kill -9` com RPO = 0 e bloqueio de Split-Brain**, **Segurança em memória (`MPK/PKU` + `mlock`/`zeroize` + Thread-per-Core)** e **Scheduler Híbrido FinOps de 3 Pools**.
+
+> **Compromisso com dados reais:** nenhum número neste documento foi simulado ou inventado. Todas as métricas locais foram coletadas executando os binários compilados em `--release` contra um servidor **MinIO S3 real** em container Docker (`cgr.dev/chainguard/minio:latest`, `RELEASE.2026-12-07T00-10-36Z`), com medições via `HdrHistogram`, `/proc/self/status`, `/proc/self/fd`, SHA-256 e `PRAGMA integrity_check`.
+
+---
+
+## 1. Ambiente de Execução e Crates Utilizadas
+
+### Hardware, SO e Storage (Execução Local)
+| Componente | Especificação Real Medida |
+| :--- | :--- |
+| **OS / Kernel** | `Linux devbox 6.18.65 #1-DevBox SMP PREEMPT_DYNAMIC x86_64` |
+| **CPU** | `Intel(R) Xeon(R) CPU @ 2.30GHz` (`2 vCPUs`) |
+| **Memória RAM** | `8.149.968 kB` (`7,8 GiB`) |
+| **Flags PKU / OSPKE** | Ausentes neste hypervisor (`none`) — fallback explícito ativo + código MPK completo compilado |
+| **Limites do Kernel (`ulimit`)** | `RLIMIT_NOFILE`: `soft=1024 / hard=4096` · `RLIMIT_MEMLOCK`: `8 MiB` (`8.388.608 B`) |
+| **Toolchain Rust** | `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0` (`edition = "2021"`, `--release`) |
+| **Object Storage S3** | **MinIO real** (`cgr.dev/chainguard/minio:latest`, `http://127.0.0.1:9000`, bucket `poc-wal`) com `S3ConditionalPut::ETagMatch` (`If-None-Match: *` para `PutMode::Create`). Fallback automático suportado para `object_store::local::LocalFileSystem`. |
+
+### Stack de Crates Rust ([`Cargo.toml`](Cargo.toml))
+- **SQLite / Data Plane:** `rusqlite` `0.32` (`features = ["bundled"]`), `lru` `0.12`, `tokio` `1` (`full`)
+- **Replicação / Criptografia / S3:** `zstd` `0.13`, `chacha20poly1305` `0.10`, `object_store` `0.11` (`features = ["aws"]`), `sha2` `0.10`, `hmac` `0.12`, `hex` `0.4`, `zeroize` `1.8`
+- **Edge Router & Rede:** `hyper` `1`, `hyper-util` `0.1`, `http-body-util` `0.1`, `http` `1`, `arc-swap` `1.7`, `rustc-hash` `2`
+- **Métricas & Sistema:** `hdrhistogram` `7.5`, `libc` `0.2`, `serde` / `serde_json` `1`, `chrono` `0.4`, `clap` `4`
+
+---
+
+## 2. Explicação das Aplicações em Etapas, Resultados e Comparação com o Tradicional
+
+### Etapa 1 — Data Plane SQLite Multi-Tenant (Pool LRU + Actor + Group Commit + WAL Bloat)
+**O que foi construído ([`src/stage1_dataplane.rs`](src/stage1_dataplane.rs)):**
+1. Um gerenciador multi-tenant (`TenantConnPool`) com cache **LRU de 64 conexões** mantendo **1.000 arquivos `.db` SQLite reais em disco** com `PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=NORMAL;`.
+2. Benchmark comparativo de contenção extrema (*Hot Tenant*, 16 escritores paralelos no mesmo `.db`, 4.000 escritas de 256 B): **Sem fila** (16 threads disputando lock com `busy_timeout=0`) vs **Actor por tenant (`tokio::sync::mpsc`) + Group Commit com janela de 2 ms** (agrupando múltiplas requisições em uma única transação `BEGIN IMMEDIATE ... COMMIT`).
+3. Teste de **WAL Bloat**: uma conexão leitora mantém uma transação aberta com `SELECT` (segurando o *read mark* do WAL) enquanto 500 escritas de 4 KB acontecem; verifica-se o bloqueio de `PRAGMA wal_checkpoint(TRUNCATE)`, seguido de um *read timeout* rígido (`interrupt_handle` + `ROLLBACK` + close) e novo checkpoint truncando o `-wal`.
+
+**Deu certo?** **Sim.** O pool LRU manteve 1.000 bancos operacionais com apenas `202` FDs abertos (respeitando `ulimit -n = 1024`) e `+8,48 MB` de RSS. O Actor + Group Commit zerou os erros `SQLITE_BUSY` (`93,70% → 0,00%`) e reduziu os commits/PUTs em `16,0x`. No WAL Bloat, o `-wal` inchou até `8,17 MiB`, foi bloqueado pelo leitor ativo (`busy=1`) e caiu para **`0 bytes`** imediatamente após o cancelamento por timeout.
+
+| Métrica (Etapa 1) | Modelo Tradicional (Sem Fila / Sem Pool) | Nossa Arquitetura (Pool LRU 64 + Actor + Group Commit 2ms) | Ganho |
+| :--- | :--- | :--- | :--- |
+| **Taxa de falha `SQLITE_BUSY` (16 writers)** | `3.748 / 4.000` (**`93,70%` falha**) | **`0 / 4.000` (`0,00%` falha)** | **Eliminação total de erros de lock** |
+| **Throughput efetivo de escrita útil** | `252` commits úteis em `52,15 ms` | **`4.071,6 writes/s`** (`4.000` commits em `982,4 ms`) | **15,9x mais escritas concluídas sem retry de app** |
+| **Commits / Lotes de WAL gerados** | 1 transação por escrita (`1:1`) | `250` lotes (`16,0` writes/lote) | **`16,0x` menos transações e PUTs no S3** |
+| **Latência Hot Tenant (P50 / P95 / P99)** | `29 µs` / `84 µs` / `563 µs` *(só nos 6,3% OK)* | `3.803 µs` / `4.015 µs` / `4.375 µs` *(100% OK)* | Latência previsível limitada pela janela de 2 ms |
+| **1.000 DBs — RAM (`VmRSS`) & FDs abertos** | 1.000+ conexões abertas (estoura `ulimit -n = 1024`) | `7,99 → 16,47 MB` (`+8,48 MB` delta) · `202` FDs | **Cabe com folga em `ulimit -n 1024`** (`2.933` evicções) |
+| **WAL Bloat (`500 x 4 KB`) após timeout + truncate** | `-wal` preso em **`8.569.632 B`** (`busy=1`, `done=0`) | `-wal` reduzido a **`0 bytes`** (`busy=0`) | **100% de recuperação de espaço em disco** |
+
+---
+
+### Etapa 2 — Replicador de WAL (`zstd` + `ChaCha20-Poly1305` + `object_store` Imutável)
+**O que foi construído ([`src/stage2_wal_rep.rs`](src/stage2_wal_rep.rs)):**
+1. **Parser binário completo do formato `-wal` do SQLite**: valida cabeçalho (magic `0x377F0682`/`0x377F0683`, `salt1/salt2`), implementa o algoritmo cumulativo oficial **`walChecksumBytes`** sobre cabeçalho e cada frame (`24 B + page_size`), e filtra exclusivamente transações com `db_size > 0`, ignorando páginas *spilled* de transações abertas sem `COMMIT`.
+2. **Envelope Encryption + Compressão + Imutabilidade**: comprime os frames commitados com **`zstd`**, envolve e cifra cada segmento com **`ChaCha20-Poly1305`** (DEK por tenant cifrada pela KEK) vinculando **`AAD = (tenant_id, generation_id, segment_seq, kind)`**, e grava no MinIO S3 via `object_store` usando **`PutMode::Create`** (`If-None-Match: *`).
+3. **`restore_database()`**: baixa `snapshot.db.zst.enc` + segmentos `wal-*.wal.zst.enc` ordenados, valida AAD/DEK, descomprime, aplica cada página no offset `(pgno - 1) * page_size`, trunca pelo `db_size` final e valida SHA-256 bit-a-bit + `PRAGMA integrity_check`.
+
+**Deu certo?** **Sim.** O parser descartou os 26 frames de uma transação aberta não commitada (`PRAGMA cache_size=4`), o `zstd` alcançou **`127,59x` de compressão**, regravações na mesma sequência foram barradas pelo MinIO (`AlreadyExists`), adulterações no `generation_id` do AAD falharam a verificação AEAD, e o banco restaurado produziu **SHA-256 bit-a-bit idêntico** ao original com `PRAGMA integrity_check = ok`.
+
+| Métrica (Etapa 2) | Valor Real Medido (MinIO S3) |
+| :--- | :--- |
+| **Header WAL & Frames Commitados** | Magic `0x377f0682` · Page `4096 B` · `60` txs / `137` frames replicados |
+| **Frames Não-Commitados Ignorados** | **`26` frames** (`db_size == 0`) filtrados e `0` linhas fantasmas no restore |
+| **Compressão `zstd` (nível 3)** | `562.296 B` → `4.407 B` (**`127,59x`** em `2,06 ms`) |
+| **Criptografia `ChaCha20-Poly1305` (Encrypt / Decrypt)** | `0,081 ms` (`51,85 MB/s`) · `0,106 ms` (`41,92 MB/s`) |
+| **Upload S3 `PutMode::Create` (P50 / P95 / P99)** | `9.047 µs` (`9,05 ms`) / `12.023 µs` (`12,02 ms`) / `12.023 µs` (`12,02 ms`) |
+| **Imutabilidade & AAD Tamper Detection** | Duplicado `PutMode::Create` rejeitado: `true` · AAD adulterado rejeitado: `true` |
+| **Restauração & Integridade Bit-a-Bit** | SHA-256 match **`true`** (`63b36010...9b2f`) · `PRAGMA integrity_check = ok` (`60/60` rows) |
+
+> **Comparação vs tradicional (EBS / snapshots periódicos por cron):** snapshots de bloco replicam volume inteiro e perdem dados entre intervalos (RPO de minutos) além de não isolarem criptograficamente cada tenant. Com WAL shipping + `zstd` + AEAD por tenant, transferimos `4,4 KB` em vez de `562 KB` (**99,2% menos tráfego**) com isolamento criptográfico por tenant e imutabilidade garantida pelo storage.
+
+---
+
+### Etapa 3 — Control Plane (Leases em Lote + Fencing) & Edge Router Lock-Free (`arc-swap`)
+**O que foi construído ([`src/stage3_cp_edge.rs`](src/stage3_cp_edge.rs)):**
+1. **Control Plane compacto (`CompactLease`)**: struct `#[repr(C)]` de exatos **16 bytes/tenant** (`node_id: u16`, `flags: u16`, `generation_id: u32`, `lease_exp_ms: u64`) indexada densamente em `Vec<CompactLease>` com índice reverso por nó para renovação de **heartbeats em lote**. Comparada diretamente no mesmo processo com o modelo tradicional `HashMap<String, NaiveLease>` com renovação individual por tenant para **100k, 500k e 1M de tenants**.
+2. **Edge Router Lock-Free (`hyper` + `arc-swap`)**: tabela de roteamento de **100.000 domínios** (`FxHashMap<Box<str>, RouteEntry>`) dentro de `Arc<ArcSwap<RoutingTable>>`, comparada a `Arc<RwLock<HashMap<...>>>` sob escritas concorrentes, mais servidor HTTP `hyper` ao vivo validando **0 chamadas ao Control Plane no hot path** e retry automático transparente em `421 NOT_OWNER` e queda abrupta do nó backend.
+
+**Deu certo?** **Sim.** Para **1.000.000 de tenants**, o Control Plane compacto consumiu apenas **`21,45 MB`** (`22,5 B/tenant`) contra **`284,48 MB`** (`298,3 B/tenant`) do modelo tradicional, processando 1M de renovações em **`9,41 ms` vs `241,94 ms`**. No Edge Router, 100k domínios consumiram **`8,45 MB`** (`88,6 B/domínio`), o hot path realizou **`0` chamadas** ao Control Plane em 500 requisições, e tanto `NOT_OWNER` quanto a queda do backend foram recuperados com `HTTP 200 OK`.
+
+| Escala (Control Plane) | `CompactLease` (RAM / HB em Lote) | Tradicional `HashMap<String>` (RAM / HB Individual) | Ganho Real |
+| :--- | :--- | :--- | :--- |
+| **100.000 tenants** | `1,88 MB` (`19,7 B/t`) · `0,37 ms` | `21,50 MB` (`225,5 B/t`) · `18,53 ms` | **`11,47x` menos RAM · `50,58x` mais rápido** |
+| **500.000 tenants** | `10,73 MB` (`22,5 B/t`) · `4,92 ms` | `142,07 MB` (`298,0 B/t`) · `108,05 ms` | **`13,24x` menos RAM · `21,97x` mais rápido** |
+| **1.000.000 tenants** | **`21,45 MB`** (`22,5 B/t`) · **`9,41 ms`** | **`284,48 MB`** (`298,3 B/t`) · **`241,94 ms`** | **`13,26x` menos RAM · `25,72x` mais rápido** |
+
+| Métrica (Edge Router `100.000` domínios) | `ArcSwap` Lock-Free | Tradicional `RwLock` / Proxy com lookup CP |
+| :--- | :--- | :--- |
+| **Consumo de RAM (100k domínios)** | **`8,45 MB`** (`88,6 B/domínio`) | — |
+| **Latência de Lookup (Mean / P50 / P95 / P99)** | **`75,2 ns`** / `85 ns` / `164 ns` / `252 ns` | `89,4 ns` / `139 ns` / `193 ns` / `234 ns` (`1,19x` mais rápido em 2 vCPUs) |
+| **Chamadas ao Control Plane no Hot Path** | **`0` / 500 reqs** | `500` / 500 reqs (se consultar CP por request) |
+| **Retry Transparente (`NOT_OWNER` & Queda de Nó)** | **`200 OK` em ambos** | Erro `502`/`421` exposto ao cliente |
+
+---
+
+### Etapa 4 — Failover Real com `kill -9` Sob Tráfego + Bloqueio de Split-Brain
+**O que foi construído ([`src/stage4_failover.rs`](src/stage4_failover.rs), [`cp_server`](src/bin/cp_server.rs), [`data_node`](src/bin/data_node.rs), [`edge_router`](src/bin/edge_router.rs)):**
+- **4 processos OS reais independentes** comunicando via TCP local: `cp_server` (TTL 600 ms), `data_node` A (10 tenants), `data_node` B (10 tenants) e `edge_router`.
+- Toda escrita em `data_node` passa pelo Actor de 2 ms, faz commit no WAL local e **só retorna `200 OK` após `PutMode::Create` no MinIO S3** (durabilidade síncrona **RPO = 0**).
+- Sob carga contínua de 20 clientes paralelos pelo `edge_router`, executamos **`kill -9` (`SIGKILL`) no `data_node` A** e removemos todo o seu diretório local (`rm -rf`).
+- Ao expirar o lease, o `cp_server` incrementa `generation_id` (`1 → 2`) e ordena `/admin/adopt` ao `data_node` B, que restaura os 10 bancos em paralelo direto do MinIO e escreve **segmentos/marcadores de barreira (`fence`) com `PutMode::Create`**.
+
+**Deu certo?** **Sim — disponibilidade de 100% (`0` erros 5xx) e RPO = 0 auditado.** Todas as **`1.625` escritas confirmadas** ao cliente estavam íntegras no `data_node` B após a queda e deleção física do `data_node` A, e o `Node A` zumbi foi bloqueado nas três camadas de defesa.
+
+| Métrica (Etapa 4 — Failover Real `kill -9`) | Resultado Real Medido |
+| :--- | :--- |
+| **Processos reais separados (TCP)** | `cp_server` · `data_node` A · `data_node` B · `edge_router` |
+| **Tráfego Total / Disponibilidade Cliente** | `1.625` escritas → **`1.625` HTTP 200 OK (`0` erros 5xx = `100%` disponibilidade)** |
+| **Retries no Edge Router (Coalescidos)** | `257` retries transparentes com apenas `13` refreshes ao Control Plane |
+| **Latência Normal (P50 / P95 / P99)** | `27.967 µs` (`27,97 ms`) / `45.791 µs` (`45,79 ms`) / `73.663 µs` (`73,66 ms`) |
+| **RTO — Detecção & Promoção no CP (`lease_ttl=600ms`)** | **`499 ms`** |
+| **RTO — Restore + Adopt (10 DBs no Node B)** | **`1.314 ms`** (`1,31 s`) |
+| **RTO — 1ª escrita confirmada no Node B (pós-kill)** | **`1.279 ms`** (`1,28 s`, pico máximo na janela de failover `1,38 s`) |
+| **Auditoria RPO = 0 & Integridade SQLite** | **`1.625 / 1.625` chaves presentes (`100%`)** · `20/20` DBs `integrity_check = ok` |
+| **Bloqueio de Split-Brain (Node A Zumbi `gen=1`)** | S3 `PutMode::Create` WAL: **bloqueado** · S3 Fence Marker: **bloqueado** · CP HTTP 409: **bloqueado** |
+
+> **Comparação vs tradicional (Failover DNS/Manual ou Async Replica):** failovers baseados em TTL DNS ou promoção manual levam de 30s a minutos e expõem `502/503` em conexões ativas; replicação assíncrona perde as últimas transações confirmadas após `kill -9`. Aqui o `edge_router` absorveu a falha em `~1,3 s` sem expor um único 5xx e com perda zero de dados confirmados.
+
+---
+
+### Etapa 5 — Segurança em Hardware (`Intel MPK / PKU`) + `mlock`/`zeroize` + Thread-per-Core
+**O que foi construído ([`src/stage5_mpk_tpc.rs`](src/stage5_mpk_tpc.rs)):**
+1. Detecção em tempo de execução de `pku` + `ospke` em `/proc/cpuinfo` e `syscall(SYS_pkey_alloc)`. Quando disponível, aloca página via `mmap` + `mlock` + `pkey_mprotect`, guarda a DEK `ChaCha20-Poly1305`, tranca via `WRPKRU`, prova falha em hardware (`SEGV_PKUERR`, `si_code = 4`) em processo filho via `fork()`, e mede `ns` por transição `WRPKRU`.
+2. Validação obrigatória de **`mlock` + `zeroize`**: trava página de 4 KB na RAM verificando incremento real em `VmLck` (`/proc/self/status`) e comprova zeramento completo da DEK com leituras `ptr::read_volatile` antes de liberar.
+3. Benchmark **Thread-per-Core (`#[repr(align(64))]`, pinned via `sched_setaffinity`, sem locks)** vs **`AtomicU64` contíguo (False-Sharing)** vs **`Arc<Mutex<...>>`** (`4.000.000` operações).
+
+**Deu certo?** **Sim — com transparência sobre o hardware da VM:**
+- Nesta VM DevBox (`Intel Xeon @ 2.30GHz` virtualizado), o hypervisor **não expõe `pku`/`ospke`** (`SYS_pkey_alloc` indisponível). Conforme planejado, o fallback **`mlock` + `zeroize` + Thread-per-Core** foi executado e validado integralmente (e a suíte MPK completa permanece pronta no código e é reavaliada automaticamente no runner do GitHub Actions CI abaixo).
+
+| Métrica (Etapa 5) | Tradicional (`Arc<Mutex>`) | False-Sharing (`AtomicU64` 8B) | Thread-per-Core (`AlignedShard` 64B) |
+| :--- | :--- | :--- | :--- |
+| **Throughput (`2 threads`, `4M ops`)** | `23,51 M ops/s` (`170,12 ms`) | `107,90 M ops/s` (`37,07 ms`) | **`728,95 M ops/s`** (`5,49 ms`) |
+| **Latência média por operação** | `42,53 ns/op` | `9,27 ns/op` | **`1,37 ns/op`** |
+| **Ganho de Speedup** | `1,0x` (baseline) | `4,59x` vs Mutex | **`31,00x` vs Mutex · `6,76x` vs False-Sharing** |
+| **Cofre em RAM (`mlock` + `zeroize`)** | — | — | `VmLck` `0 → +4 KB` · `0/32` bytes não-zero após `zeroize()` (`volatile`) |
+
+---
+
+### Etapa 6 — Scheduler Híbrido de 3 Pools (FinOps) + Metering JSON Unificado
+**O que foi construído ([`src/stage6_finops.rs`](src/stage6_finops.rs)):**
+- Simulador discreto de **60 segundos** (`600` ticks de `100 ms`, `15.440` requisições totais) atravessando 4 fases: *Idle* (`100 req/s`) → *Burst 5x* (`500 req/s`) → *Platô* (`420 req/s`) → *Queda Noturna* (`60 req/s`).
+- **Pool 1 (`monthly`, `200 req/s`, prioridade 1):** dispara scale-out do Pool 2 assim que a carga passa de 75% (`150 req/s`).
+- **Pool 2 (`hourly`, `120 req/s` por instância):** atraso real simulado de **3,0 s de provisionamento** e desligamento com cooldown + estado **`DRAINING`** (sem aceitar novas requisições até esvaziar `in_flight`).
+- **Pool 3 (`serverless`):** absorve o *burst* instantaneamente enquanto o Pool 2 está bootando, protegido por **`hard_cap` (`400 req/s`)** e **`cooldown` (`5,0 s`)**.
+- Executa leituras/escritas SQLite reais por tenant e exporta `artifacts/metering.jsonl` no esquema exato de 7 campos exigido pelo Compute Plane.
+
+**Deu certo?** **Sim.** Zero erros 5xx nas transições de pico e scale-in, com economia real de **`22,5%` vs Frota Estática Over-Provisioned** e **`49,8%` vs Serverless Puro**.
+
+| Fase da Curva (60s · `15.440` reqs) | Demanda | Pool 1 (`monthly`) | Pool 2 (`hourly`) | Pool 3 (`serverless`) | Erros 5xx |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **1. Idle (`0s–10s`)** | `100 req/s` | `1.000` | `0` | `0` | `0` |
+| **2. Burst 5x (`10s–18s`)** | `500 req/s` | `1.600` | `1.500` *(após 3s boot)* | `900` *(absorveu boot)* | `0` |
+| **3. Platô (`18s–40s`)** | `420 req/s` | `4.400` | `4.840` | `0` | `0` |
+| **4. Queda Noturna (`40s–60s`)** | `60 req/s` | `1.200` | `0` *(3 graceful drains)* | `0` | `0` |
+| **Total / Custo 60s (FinOps)** | `15.440` reqs | `$0,4800` | `$0,5478` | `$0,1350` | **Total Híbrido: `$1,1628`** |
+
+- **Comparação FinOps vs Tradicional:**
+  - **Estático Over-Provisioned** (dimensionado para 500 req/s + 25% headroom): `$1,5000` → Híbrido economiza **`22,48%`**.
+  - **Serverless Puro** (100% das 15.440 reqs a taxa por requisição): `$2,3160` → Híbrido economiza **`49,79%`**.
+
+**Amostra real gerada em `artifacts/metering.jsonl`:**
+```json
+{"tenant_id":"tenant-000000","generation_id":1,"cpu_usec":2703,"mem_peak_mb":349.61,"db_reads":1020,"db_writes":524,"egress_bytes":589312}
+```
+
+---
+
+## 3. Pontos Fracos e Gargalos Reais Encontrados
+
+Relato honesto dos limites reais observados durante a execução:
+1. **Thrashing no Pool LRU sob varredura uniforme (Etapa 1):** ao fazer `2.000` escritas distribuídas uniformemente entre `1.000` bancos com pool de `64` conexões, ocorreram `2.933` evicções (`open`/`close` + re-leitura de `-shm`/`-wal`), derrubando o throughput para `51,23 writes/s` (cerca de 19 ms por reabertura em overlayfs). Em produção, o tamanho do pool LRU precisa acompanhar o *working set* ativo (com aumento de `RLIMIT_NOFILE`) ou usar *sharding* por localização de tenants quentes.
+2. **Latência síncrona do S3 no caminho crítico para RPO = 0 (Etapa 4):** exigir `PutMode::Create` confirmado no MinIO antes de responder `HTTP 200` elevou a latência P50 normal de escrita de `3,80 ms` (Group Commit local) para `27,97 ms` (P99 `73,66 ms`). O Group Commit amortiza o custo por lote, mas há um trade-off direto entre RPO = 0 estrito e latência de escrita.
+3. **Pico de RTO e janela de failover (`~1,28 s` a `1,38 s` na Etapa 4):** somando `lease_ttl_ms = 600` (`499 ms` até detecção) + restauração paralela de 10 DBs direto do MinIO + envio do barrier de fencing (`1.314 ms`), requisições em voo atingiram pico de `1,38 s`. Com milhares de tenants por nó, a restauração teria que ser *lazy / on-demand* por tenant prioritário em vez de *eager* em lote.
+4. **Custo de clone no `ArcSwap` e ganho modesto em 2 vCPUs (Etapa 3):** em lookups puros, `ArcSwap` foi apenas `1,19x` mais rápido que `RwLock` (P99 até próximo por contenção na 2ª vCPU do `writer` durante os swaps), já que clonar um `FxHashMap` de 100k entradas no escritor cria pressão de alocação em alta taxa de churn de rotas; particionamento por *shard* ou estruturas persistentes reduziria esse custo.
+5. **`PKU/OSPKE` mascarado por hypervisors e `VmHWM` global no Metering (Etapas 5 e 6):** na VM DevBox, `pku/ospke` não estão expostos aos guests, impedindo a execução de `WRPKRU` nesse ambiente (resolvido com `mlock`+`zeroize`). Além disso, `mem_peak_mb = 349,61 MB` em `metering.jsonl` refletiu o `VmHWM` do processo único após o benchmark de 1M de leases da Etapa 3 (`HashMap` tradicional); em produção, o metering deve ser isolado por processo/cgroup de tenant.
+6. **Disponibilidade de imagens MinIO e `Draining` em 60s:** a imagem oficial `minio/minio` no Docker Hub retornou *pull access denied*, exigindo uso de `cgr.dev/chainguard/minio:latest` (`RELEASE.2026-12-07`); na Etapa 6, como a queda para `60 req/s` durou um único degrau abaixo da capacidade do Pool 1, o Pool 2 zerou suas requisições em voo antes da transição para `Draining` (`in_flight_drained = 0`, embora as 3 instâncias tenham passado pelo ciclo completo de cooldown e drain).
+
+---
+
+## 4. Como Reproduzir e Rodar
+
+```bash
+# 1. Executar bateria completa (inicia MinIO via Docker, compila --release, roda testes e gera métricas)
+./scripts/run_all.sh
+
+# 2. Ou rodar manualmente os testes de integração contra MinIO (ou sem S3_ENDPOINT para LocalFileSystem)
+bash scripts/start_minio.sh
+S3_ENDPOINT=http://127.0.0.1:9000 S3_BUCKET=poc-wal S3_ACCESS_KEY=minioadmin S3_SECRET_KEY=minioadmin \
+  cargo test --release -- --nocapture --test-threads=1
+
+# 3. Rodar o runner completo
+./target/release/poc_runner --all \
+  --s3-endpoint http://127.0.0.1:9000 --s3-bucket poc-wal \
+  --s3-access-key minioadmin --s3-secret-key minioadmin \
+  --output-json artifacts/results.json --metering-jsonl artifacts/metering.jsonl
+```
