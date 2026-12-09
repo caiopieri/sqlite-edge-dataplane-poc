@@ -1,8 +1,8 @@
 # SQLite Edge Data Plane PoC (Rust)
 
-[![Rust PoC Suite (Stages 1-6 + S3/MinIO)](https://github.com/caiopieri/sqlite-edge-dataplane-poc/actions/workflows/ci.yml/badge.svg)](https://github.com/caiopieri/sqlite-edge-dataplane-poc/actions/workflows/ci.yml)
+[![Rust PoC Suite (Stages 1-10 + S3/MinIO)](https://github.com/caiopieri/sqlite-edge-dataplane-poc/actions/workflows/ci.yml/badge.svg)](https://github.com/caiopieri/sqlite-edge-dataplane-poc/actions/workflows/ci.yml)
 
-Bateria completa de **6 Provas de Conceito (PoCs)** em **Rust** (compiladas e medidas em `--release`) validando uma arquitetura moderna de **Data Plane SQLite + WAL multi-tenant**, **Replicação Criptografada Imutável para Object Storage S3/MinIO**, **Control Plane compacto com Leases em lote + Fencing**, **Edge Router lock-free (`arc-swap`)**, **Failover real via `kill -9` com RPO = 0 e bloqueio de Split-Brain**, **Segurança em memória (`MPK/PKU` + `mlock`/`zeroize` + Thread-per-Core)** e **Scheduler Híbrido FinOps de 3 Pools**.
+Bateria completa de **10 Provas de Conceito (PoCs)** em **Rust** (compiladas e medidas em `--release`) validando uma arquitetura completa de **Data Plane SQLite + WAL multi-tenant**, **Replicação Criptografada Imutável para Object Storage S3/MinIO**, **Control Plane compacto com Leases em lote + Fencing**, **Edge Router lock-free (`arc-swap`) + Cloudflare `pingora` com Rate Limiter**, **Failover Cold S3 e Hot Standby `<50 ms` via `kill -9` com RPO = 0**, **Compaction/PITR/Branching**, **RAG Vetorial SIMD (AVX2+FMA) + Fila Durável**, **Segurança em memória (`MPK/PKU` + `mlock`/`zeroize` + Thread-per-Core)** e **Scheduler Híbrido FinOps de 3 Pools**.
 
 > **Compromisso com dados reais:** nenhum número neste documento foi simulado ou inventado. Todas as métricas locais foram coletadas executando os binários compilados em `--release` contra um servidor **MinIO S3 real** em container Docker (`cgr.dev/chainguard/minio:latest`, `RELEASE.2026-12-07T00-10-36Z`), com medições via `HdrHistogram`, `/proc/self/status`, `/proc/self/fd`, SHA-256 e `PRAGMA integrity_check`.
 
@@ -14,7 +14,7 @@ Bateria completa de **6 Provas de Conceito (PoCs)** em **Rust** (compiladas e me
 | Componente | Especificação Real Medida |
 | :--- | :--- |
 | **OS / Kernel** | `Linux devbox 6.18.65 #1-DevBox SMP PREEMPT_DYNAMIC x86_64` |
-| **CPU** | `Intel(R) Xeon(R) CPU @ 2.30GHz` (`2 vCPUs`) |
+| **CPU** | `Intel(R) Xeon(R) CPU @ 2.30GHz` (`2 vCPUs`, com `avx2` + `fma`) |
 | **Memória RAM** | `8.149.968 kB` (`7,8 GiB`) |
 | **Flags PKU / OSPKE** | Ausentes neste hypervisor (`none`) — fallback explícito ativo + código MPK completo compilado |
 | **Limites do Kernel (`ulimit`)** | `RLIMIT_NOFILE`: `soft=1024 / hard=4096` · `RLIMIT_MEMLOCK`: `8 MiB` (`8.388.608 B`) |
@@ -22,9 +22,9 @@ Bateria completa de **6 Provas de Conceito (PoCs)** em **Rust** (compiladas e me
 | **Object Storage S3** | **MinIO real** (`cgr.dev/chainguard/minio:latest`, `http://127.0.0.1:9000`, bucket `poc-wal`) com `S3ConditionalPut::ETagMatch` (`If-None-Match: *` para `PutMode::Create`). Fallback automático suportado para `object_store::local::LocalFileSystem`. |
 
 ### Stack de Crates Rust ([`Cargo.toml`](Cargo.toml))
-- **SQLite / Data Plane:** `rusqlite` `0.32` (`features = ["bundled"]`), `lru` `0.12`, `tokio` `1` (`full`)
+- **SQLite / Data Plane:** `rusqlite` `0.32` (`features = ["bundled"]`), `lru` `0.12`, `tokio` `>=1.40, <1.54` (`1.53.3`, `full`)
 - **Replicação / Criptografia / S3:** `zstd` `0.13`, `chacha20poly1305` `0.10`, `object_store` `0.11` (`features = ["aws"]`), `sha2` `0.10`, `hmac` `0.12`, `hex` `0.4`, `zeroize` `1.8`
-- **Edge Router & Rede:** `hyper` `1`, `hyper-util` `0.1`, `http-body-util` `0.1`, `http` `1`, `arc-swap` `1.7`, `rustc-hash` `2`
+- **Edge Router, Pingora & Rede:** `pingora` `0.8.1` (`features = ["proxy"]`), `pingora-core` / `pingora-proxy` / `pingora-limits` / `pingora-http` `0.8.1`, `hyper` `1`, `hyper-util` `0.1`, `http-body-util` `0.1`, `http` `1`, `arc-swap` `1.7`, `rustc-hash` `2`, `async-trait` `0.1`
 - **Métricas & Sistema:** `hdrhistogram` `7.5`, `libc` `0.2`, `serde` / `serde_json` `1`, `chrono` `0.4`, `clap` `4`
 
 ---
