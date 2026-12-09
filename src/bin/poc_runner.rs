@@ -20,11 +20,12 @@ use sqlite_edge_dataplane_poc::stage9_rag_queue::{
 use sqlite_edge_dataplane_poc::stage10_pingora::{
     discover_pingora_edge_bin, run_stage10, Stage10Report,
 };
+use sqlite_edge_dataplane_poc::stage11_shared_immutable::{run_stage11, Stage11Report};
 use sqlite_edge_dataplane_poc::storage::{build_object_store, StorageConfig};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
-#[command(name = "poc_runner", about = "SQLite Edge Data Plane 10-Stage PoC Runner")]
+#[command(name = "poc_runner", about = "SQLite Edge Data Plane 11-Stage PoC Runner")]
 struct Args {
     #[arg(long, default_value_t = false)]
     all: bool,
@@ -68,6 +69,7 @@ struct FullReport {
     stage8: Option<Stage8Report>,
     stage9: Option<Stage9Report>,
     stage10: Option<Stage10Report>,
+    stage11: Option<Stage11Report>,
 }
 
 fn format_markdown_summary(rep: &FullReport) -> String {
@@ -327,6 +329,62 @@ fn format_markdown_summary(rep: &FullReport) -> String {
             s10.live_swap_zero_5xx_verified
         ));
     }
+
+    if let Some(s11) = &rep.stage11 {
+        s.push_str("## Etapa 11 — Banco Compartilhado Imutável (Write Once, Read Millions)\n");
+        s.push_str(&format!(
+            "- **Dataset Selado (`{}` — {} linhas, `DELETE + VACUUM + ANALYZE`, no-WAL={})**: `{:.2} MB` raw -> `{:.2} MB` zstd (`{:.2}x`), SHA-256 `{}`, `mmap_size={}` B\n",
+            s11.sealed.s3_key_v1,
+            s11.sealed.v1_rows,
+            s11.sealed.v1_no_wal_or_shm_files,
+            s11.sealed.v1_raw_bytes as f64 / (1024.0 * 1024.0),
+            s11.sealed.v1_zst_bytes as f64 / (1024.0 * 1024.0),
+            s11.sealed.v1_compression_ratio,
+            s11.sealed.v1_sha256_match,
+            s11.sealed.v1_mmap_size_active
+        ));
+        s.push_str(&format!(
+            "- **Leitura FTS5 ({} threads)**: `immutable=1+mmap` `{:.0} QPS` (P50 `{:.3} ms`, P99 `{:.3} ms`) vs WAL `{:.0} QPS` (P50 `{:.3} ms`, P99 `{:.3} ms`) -> **{:.2}x QPS**\n",
+            s11.read_benchmark.concurrent_threads,
+            s11.read_benchmark.immutable_mmap_qps,
+            s11.read_benchmark.immutable_mmap_latency.p50_us as f64 / 1000.0,
+            s11.read_benchmark.immutable_mmap_latency.p99_us as f64 / 1000.0,
+            s11.read_benchmark.wal_std_qps,
+            s11.read_benchmark.wal_std_latency.p50_us as f64 / 1000.0,
+            s11.read_benchmark.wal_std_latency.p99_us as f64 / 1000.0,
+            s11.read_benchmark.qps_speedup_ratio
+        ));
+        s.push_str(&format!(
+            "- **Page Cache RAM (1->128 conns)**: `immutable+mmap` extra `{:.3} MB/cliente` (file PSS delta `+{:.3} MB`) vs WAL padrão `{:.3} MB/cliente`\n",
+            s11.ram_sharing.immutable_extra_pss_per_client_mb,
+            s11.ram_sharing.immutable_extra_pss_file_mb,
+            s11.ram_sharing.wal_std_extra_pss_per_client_mb
+        ));
+        s.push_str(&format!(
+            "- **Zero-Downtime Swap `v1 -> v2` (`{} -> {}` linhas, `arc-swap`={} ns)**: `v1={}` + `v2={}` queries (`{} erros`, `{} locks`), `novaedge_v2`={}, metering `{}` ({} regs)\n",
+            s11.sealed.v1_rows,
+            s11.zero_downtime_swap.v2_rows,
+            s11.zero_downtime_swap.swap_atomic_ns,
+            s11.zero_downtime_swap.v1_queries_served,
+            s11.zero_downtime_swap.v2_queries_served,
+            s11.zero_downtime_swap.swap_errors,
+            s11.zero_downtime_swap.lock_blocked_errors,
+            s11.zero_downtime_swap.v2_new_records_verified_queries,
+            s11.zero_downtime_swap.metering_schema_valid,
+            s11.zero_downtime_swap.metering_records_count
+        ));
+        s.push_str(&format!(
+            "- **Analítico GROUP BY (100k linhas, 100 grupos exact={})**: SQLite `immutable=1` `{:.2} ms` (warm `{:.2} ms`) vs Parquet S3 projection `{:.2} ms` (warm `{:.2} ms`, local `{:.2} ms`, {:.1}% bytes skipped / {} KB S3)\n",
+            s11.parquet_analytics.results_exact_match,
+            s11.parquet_analytics.sqlite_group_by_cold_ms,
+            s11.parquet_analytics.sqlite_group_by_warm_ms,
+            s11.parquet_analytics.parquet_s3_projected_cold_ms,
+            s11.parquet_analytics.parquet_s3_projected_warm_ms,
+            s11.parquet_analytics.parquet_local_projected_warm_ms,
+            s11.parquet_analytics.parquet_s3_bytes_skipped_pct,
+            s11.parquet_analytics.parquet_s3_bytes_fetched_per_query / 1024
+        ));
+    }
     s
 }
 
@@ -555,6 +613,31 @@ async fn main() -> Result<()> {
         None
     };
 
+    let stage11 = if should_run(11) {
+        println!("\n[Stage 11] Running Shared Immutable Dataset (100k FTS5, immutable+mmap, ArcSwap v1->v2, Parquet S3)...");
+        let m11_path = args.metering_jsonl.with_file_name("metering_stage11.jsonl");
+        let r = run_stage11(&args.work_dir, &store, &backend_label, &m11_path).await?;
+        println!(
+            "  Done: v1={:.2}MB (zstd {:.2}MB), Imm={:.0} QPS vs WAL={:.0} QPS ({:.2}x), ExtraPSS={:.3}MB vs {:.3}MB, Swap v1->v2 0err={} ({}+{} q), Parquet S3 skipped {:.1}% ({:.2}ms vs SQLite {:.2}ms)",
+            r.sealed.v1_raw_bytes as f64 / (1024.0 * 1024.0),
+            r.sealed.v1_zst_bytes as f64 / (1024.0 * 1024.0),
+            r.read_benchmark.immutable_mmap_qps,
+            r.read_benchmark.wal_std_qps,
+            r.read_benchmark.qps_speedup_ratio,
+            r.ram_sharing.immutable_extra_pss_per_client_mb,
+            r.ram_sharing.wal_std_extra_pss_per_client_mb,
+            r.zero_downtime_swap.swap_errors == 0 && r.zero_downtime_swap.lock_blocked_errors == 0,
+            r.zero_downtime_swap.v1_queries_served,
+            r.zero_downtime_swap.v2_queries_served,
+            r.parquet_analytics.parquet_s3_bytes_skipped_pct,
+            r.parquet_analytics.parquet_s3_projected_warm_ms,
+            r.parquet_analytics.sqlite_group_by_warm_ms
+        );
+        Some(r)
+    } else {
+        None
+    };
+
     let full = FullReport {
         env,
         storage_backend: backend_label,
@@ -568,6 +651,7 @@ async fn main() -> Result<()> {
         stage8,
         stage9,
         stage10,
+        stage11,
     };
 
     if let Some(p) = args.output_json.parent() {

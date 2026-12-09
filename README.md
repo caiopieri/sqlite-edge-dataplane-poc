@@ -1,10 +1,10 @@
 # SQLite Edge Data Plane PoC (Rust)
 
-[![Rust PoC Suite (Stages 1-10 + S3/MinIO)](https://github.com/caiopieri/sqlite-edge-dataplane-poc/actions/workflows/ci.yml/badge.svg)](https://github.com/caiopieri/sqlite-edge-dataplane-poc/actions/workflows/ci.yml)
+[![Rust PoC Suite (Stages 1-11 + S3/MinIO)](https://github.com/caiopieri/sqlite-edge-dataplane-poc/actions/workflows/ci.yml/badge.svg)](https://github.com/caiopieri/sqlite-edge-dataplane-poc/actions/workflows/ci.yml)
 
-Bateria completa de **10 Provas de Conceito (PoCs)** em **Rust** (compiladas e medidas em `--release`) validando uma arquitetura completa de **Data Plane SQLite + WAL multi-tenant**, **Replicação Criptografada Imutável para Object Storage S3/MinIO**, **Control Plane compacto com Leases em lote + Fencing**, **Edge Router lock-free (`arc-swap`) + Cloudflare `pingora` com Rate Limiter**, **Failover Cold S3 e Hot Standby `<50 ms` via `kill -9` com RPO = 0**, **Compaction/PITR/Branching**, **RAG Vetorial SIMD (AVX2+FMA) + Fila Durável**, **Segurança em memória (`MPK/PKU` + `mlock`/`zeroize` + Thread-per-Core)** e **Scheduler Híbrido FinOps de 3 Pools**.
+Bateria completa de **11 Provas de Conceito (PoCs)** em **Rust** (compiladas e medidas em `--release`) validando uma arquitetura completa de **Data Plane SQLite + WAL multi-tenant**, **Replicação Criptografada Imutável para Object Storage S3/MinIO**, **Control Plane compacto com Leases em lote + Fencing**, **Edge Router lock-free (`arc-swap`) + Cloudflare `pingora` com Rate Limiter**, **Failover Cold S3 e Hot Standby `<50 ms` via `kill -9` com RPO = 0**, **Compaction/PITR/Branching**, **RAG Vetorial SIMD (AVX2+FMA) + Fila Durável**, **Banco Compartilhado Imutável (`immutable=1 + mmap` + Page Cache Linux + `Parquet` analítico S3)**, **Segurança em memória (`MPK/PKU` + `mlock`/`zeroize` + Thread-per-Core)** e **Scheduler Híbrido FinOps de 3 Pools**.
 
-> **Compromisso com dados reais:** nenhum número neste documento foi simulado ou inventado. Todas as métricas locais foram coletadas executando os binários compilados em `--release` contra um servidor **MinIO S3 real** em container Docker (`cgr.dev/chainguard/minio:latest`, `RELEASE.2026-12-07T00-10-36Z`), com medições via `HdrHistogram`, `/proc/self/status`, `/proc/self/fd`, SHA-256 e `PRAGMA integrity_check`.
+> **Compromisso com dados reais:** nenhum número neste documento foi simulado ou inventado. Todas as métricas locais foram coletadas executando os binários compilados em `--release` contra um servidor **MinIO S3 real** em container Docker (`cgr.dev/chainguard/minio:latest`, `RELEASE.2026-12-07T00-10-36Z`), com medições via `HdrHistogram`, `/proc/self/status`, `/proc/self/smaps_rollup`, `/proc/self/fd`, SHA-256 e `PRAGMA integrity_check`.
 
 ---
 
@@ -22,7 +22,7 @@ Bateria completa de **10 Provas de Conceito (PoCs)** em **Rust** (compiladas e m
 | **Object Storage S3** | **MinIO real** (`cgr.dev/chainguard/minio:latest`, `http://127.0.0.1:9000`, bucket `poc-wal`) com `S3ConditionalPut::ETagMatch` (`If-None-Match: *` para `PutMode::Create`). Fallback automático suportado para `object_store::local::LocalFileSystem`. |
 
 ### Stack de Crates Rust ([`Cargo.toml`](Cargo.toml))
-- **SQLite / Data Plane:** `rusqlite` `0.32` (`features = ["bundled"]`), `lru` `0.12`, `tokio` `>=1.40, <1.54` (`1.53.3`, `full`)
+- **SQLite / Data Plane / Analítico:** `rusqlite` `0.32` (`features = ["bundled"]`), `lru` `0.12`, `tokio` `>=1.40, <1.54` (`1.53.3`, `full`), `parquet` / `arrow-array` / `arrow-schema` `54.3.1` (`zstd`, `object_store` async range reader)
 - **Replicação / Criptografia / S3:** `zstd` `0.13`, `chacha20poly1305` `0.10`, `object_store` `0.11` (`features = ["aws"]`), `sha2` `0.10`, `hmac` `0.12`, `hex` `0.4`, `zeroize` `1.8`
 - **Edge Router, Pingora & Rede:** `pingora` `0.8.1` (`features = ["proxy"]`), `pingora-core` / `pingora-proxy` / `pingora-limits` / `pingora-http` `0.8.1`, `hyper` `1`, `hyper-util` `0.1`, `http-body-util` `0.1`, `http` `1`, `arc-swap` `1.7`, `rustc-hash` `2`, `async-trait` `0.1`
 - **Métricas & Sistema:** `hdrhistogram` `7.5`, `libc` `0.2`, `serde` / `serde_json` `1`, `chrono` `0.4`, `clap` `4`
@@ -272,24 +272,49 @@ Relato honesto dos limites reais observados durante a execução:
 
 ---
 
-## Resumo Consolidado (Etapas 1 a 10 — DevBox Local vs. GitHub Actions CI c/ MinIO S3 Real)
+### Etapa 11 — Banco Compartilhado Imutável ("Write Once, Read Millions") + Parquet Analítico
 
-> Pipeline CI verificado: **[GitHub Actions Run #48371091438](https://github.com/caiopieri/sqlite-edge-dataplane-poc/actions/runs/48371091438)** (`ubuntu-latest`, `AMD EPYC 9V74 4 vCPU`, `16 GB RAM`, `rustc 1.100.1`, `MinIO S3 Real`, **10/10** testes verdes + `--all` em `3m41s`).
+- **Implementação:** [`src/stage11_shared_immutable.rs`](src/stage11_shared_immutable.rs) (`run_stage11`), [`tests/integration_tests.rs`](tests/integration_tests.rs)
+- **O que foi feito:**
+  1. **Selagem & Distribuição (`v1`):** Geramos **100.000 registros** no SQLite com índice completo **`FTS5`**, índice secundário composto `(category, in_stock, price_cents, rating DESC)` e vetores `64D f32` pré-calculados (`65,52 MiB`), selados com `PRAGMA journal_mode=DELETE; VACUUM; ANALYZE;` (arquivo único limpo sem `-wal`/`-shm`), comprimidos em `zstd` (`27,73 MiB`, `2,36x`) e publicados no MinIO S3 em `datasets/catalogo/v1.db.zst`. Download + descompressão + swap atômico local levaram `644,94 ms` com **SHA-256 idêntico** e `PRAGMA integrity_check = ok`.
+  2. **Leitura Compartilhada (`immutable=1 + mmap_size = 256 MiB`) vs. WAL Padrão com Locks:** Disparando **32 threads concorrentes** fazendo buscas `FTS5 MATCH` + filtros SQL por `2,0 s` no mesmo arquivo, medimos QPS, latência e o consumo real de RAM física (`PSS` / `Pss_File` / `Pss_Anon` em `/proc/self/smaps_rollup`) escalando de `1 → 32 → 128` conexões abertas simultâneas.
+  3. **Atualização Zero-Downtime (`v1 → v2`) com `arc-swap`:** Enquanto **16 threads concorrentes** martelavam a `v1` entre **100 tenants**, construímos `v2` em background (`110.000` linhas com `+10.000` registros contendo o token `novaedge_v2`), publicamos `datasets/catalogo/v2.db.zst` no MinIO, baixamos e trocamos via **`ArcSwap::store`** gravando `metering_stage11.jsonl` por `tenant_id`.
+  4. **Camada Analítica Apache Parquet no MinIO S3:** Exportamos as mesmas `100.000` linhas para `datasets/catalogo/v1.parquet` (`10` row groups, ZSTD, `24,32 MiB`) e comparamos `GROUP BY category, region` (`COUNT`, `SUM(price_cents)`, `AVG(rating)`, `SUM(stock)`, `100` grupos) no SQLite `immutable=1` vs. **`ParquetObjectReader` sob demanda via HTTP Range GET + *column projection pushdown*** (`[category, region, price_cents, rating, stock]`, ignorando `title`, `description` e `embedding`).
+- **Métricas reais medidas (DevBox `2 vCPUs` Xeon, MinIO S3 real):**
+  - **Throughput & Latência (`32` threads, `FTS5` + filtro SQL):** `immutable=1 + mmap` alcançou **`2.965 QPS`** (`P50 8,83 ms` · `P99 45,02 ms`) contra **`1.032 QPS`** (`P50 30,35 ms` · `P99 78,78 ms`) do `WAL` padrão com locks — **`2,87x` mais QPS** e **`3,44x` menor P50**.
+  - **Compartilhamento físico no Page Cache (`1 → 128` conexões via `smaps_rollup`):**
+    - `immutable=1 + mmap` (`cache_size = -128`): `PSS` total subiu apenas `188,20 MB → 214,13 MB` (**`+0,204 MB` físicos/cliente**, com `VmRSS` virtual aparente de `6.631,90 MB` por múltiplos `mmap`s apontarem aos **mesmos frames físicos do Page Cache**!).
+    - `WAL padrão` (`mmap_size = 0`, `cache_size = -2000`): `PSS` saltou `138,91 MB → 409,14 MB` (`Pss_Anon` subiu `+270,23 MB`, ou **`+2,128 MB/cliente`** — **`10,42x` mais RAM por cliente** vs. `immutable=1+mmap`, além de `65,52 MB/cliente` se fossem arquivos dedicados).
+  - **Swap Atômico `v1 → v2` (`arc-swap` em `4,4 µs`):** **`55.209` queries totais** (`52.116` em `v1` + `3.093` em `v2`), **`195` queries validando os novos registros `novaedge_v2`**, **`0` erros**, **`0` bloqueios de lock**, `metering_stage11.jsonl` com **`100 / 100` registros válidos** (`55.209` `db_reads`).
+  - **Analítico `GROUP BY` (100k linhas · `results_exact_match = true` nos 100 grupos):**
+    - **SQLite `immutable=1 + mmap` (row-store local):** `187,11 ms` cold / **`179,95 ms` warm**, delta `PSS +6,12 MB`.
+    - **Parquet S3 On-Demand (`ProjectionMask`):** `43,08 ms` cold / **`41,56 ms` warm** (**`4,33x` mais rápido que SQLite**; **`20,69 ms` warm lendo Parquet local = `8,70x`**), delta **`PSS +0,72 MB` (`8,5x` menos RAM)**, transferindo só **`245.375 B` (`239,6 KiB`, `52` Range GETs) = `99,04%` dos `24,32 MiB` pulados na rede**.
+- **Comparação & Trade-off Arquitetural:**
+  - **SQLite `immutable=1 + mmap`** brilha em consultas pontuais, *joins* indexados e buscas **`FTS5`** com concorrência massiva e ~0 RAM adicional de Page Cache por cliente (`2.965 QPS` em 2 vCPUs).
+  - **Apache Parquet no MinIO S3** vence com folga (`4,33x` sobre HTTP S3 / `8,70x` local) em varreduras analíticas (`GROUP BY` em 100k linhas) porque lê apenas as colunas necessárias sem tocar nos ~26 MB de embeddings/textos — formando um par complementar perfeito (*hot OLTP/FTS5 em SQLite imutável + OLAP em Parquet no mesmo Object Storage*).
+- **Nota técnica medida no Linux (`VmRSS` vs `PSS`):** Ao abrir 128 conexões `mmap` independentes no mesmo processo, o `VmRSS` contabiliza os PTEs 128 vezes (`6.631,9 MB`), gerando alarme falso se medido ingenuamente; o `/proc/self/smaps_rollup` (`PSS`) revela o uso real de RAM física compartilhada (`214,1 MB`, apenas `+0,204 MB/cliente`).
+
+---
+
+## Resumo Consolidado (Etapas 1 a 11 — DevBox Local vs. GitHub Actions CI c/ MinIO S3 Real)
+
+> Pipeline CI verificado (Etapas 1–10): **[GitHub Actions Run #48371091438](https://github.com/caiopieri/sqlite-edge-dataplane-poc/actions/runs/48371091438)** (`ubuntu-latest`, `AMD EPYC 9V74 4 vCPU`, `16 GB RAM`, `rustc 1.100.1`, `MinIO S3 Real`, **10/10** testes verdes + `--all` em `3m41s`). Métricas da Etapa 11 no CI 4-vCPU serão preenchidas no próximo commit pós-pipeline.
 
 | Etapa | Benchmark / Validação | DevBox (`2 vCPU` Xeon, MinIO S3) | GitHub Actions CI (`4 vCPU` EPYC, MinIO S3) | Status |
 |---|---|---|---|---|
-| **1. Data Plane** | 1.000 DBs + LRU(64) / Group Commit 2ms / Bloat | `+8.61 MB` (`202` FDs); `0` `SQLITE_BUSY` vs `94.5%`; `16.0x` menos lotes; WAL → `0 B` | `+8.41 MB` (`205` FDs, `789.9 w/s`); `0` `SQLITE_BUSY` vs `95.4%`; `4.665 w/s`; WAL → `0 B` | ✅ |
-| **2. WAL Replicator** | `zstd` + `ChaCha20-Poly1305` + `PutMode::Create` | `127.59x` (`562 KB → 4.4 KB`); enc `53.3 MB/s`; PUT P50 `9.7 ms`; SHA-256 + `ok` | `127.59x`; enc `158.1 MB/s`; PUT P50 `1.12 ms`; duplicado & AAD rejeitados; `ok` | ✅ |
-| **3. CP + Edge Router** | Leases 1M tenants + Edge 100k domínios (`arc-swap`) | `21.40 MB` (`22.4 B/t`, `13.3x` RAM, `24.2x` CPU); Edge `8.45 MB`, `72.6 ns` (`0` CP) | `21.91 MB` (`23.0 B/t`, `13.0x` RAM, `38.7x` CPU); Edge `8.34 MB`, `26.2 ns` (`0` CP) | ✅ |
-| **4. Failover Cold S3** | `kill -9` Node A + `rm -rf` sob tráfego | `1.745/1.745` `200 OK`, **`0` `5xx`**, RTO `1.31 s`, RPO=0, Zombie bloqueado | `2.738/2.738` `200 OK`, **`0` `5xx`**, RTO `824 ms`, RPO=0, Zombie bloqueado | ✅ |
-| **5. Segurança & TPC** | `mlock` + `zeroize` + Thread-per-Core 64B | PKU ausente no hypervisor; `VmLck +4 KB`; TPC `755.7 M ops/s` (`37.1x` vs `Mutex`) | PKU ausente no hypervisor; `VmLck +4 KB`; TPC **`2.311,4 M ops/s` (`49.5x` vs `Mutex`)** | ✅ |
+| **1. Data Plane** | 1.000 DBs + LRU(64) / Group Commit 2ms / Bloat | `+8.66 MB` (`202` FDs); `0` `SQLITE_BUSY` vs `94.5%`; `16.0x` menos lotes; WAL → `0 B` | `+8.41 MB` (`205` FDs, `789.9 w/s`); `0` `SQLITE_BUSY` vs `95.4%`; `4.665 w/s`; WAL → `0 B` | ✅ |
+| **2. WAL Replicator** | `zstd` + `ChaCha20-Poly1305` + `PutMode::Create` | `127.59x` (`562 KB → 4.4 KB`); enc `57.9 MB/s`; PUT P50 `7.7 ms`; SHA-256 + `ok` | `127.59x`; enc `158.1 MB/s`; PUT P50 `1.12 ms`; duplicado & AAD rejeitados; `ok` | ✅ |
+| **3. CP + Edge Router** | Leases 1M tenants + Edge 100k domínios (`arc-swap`) | `21.59 MB` (`22.6 B/t`, `13.2x` RAM, `23.7x` CPU); Edge `8.43 MB`, `67.1 ns` (`0` CP) | `21.91 MB` (`23.0 B/t`, `13.0x` RAM, `38.7x` CPU); Edge `8.34 MB`, `26.2 ns` (`0` CP) | ✅ |
+| **4. Failover Cold S3** | `kill -9` Node A + `rm -rf` sob tráfego | `1.640/1.640` `200 OK`, **`0` `5xx`**, RTO `1.22 s`, RPO=0, Zombie bloqueado | `2.738/2.738` `200 OK`, **`0` `5xx`**, RTO `824 ms`, RPO=0, Zombie bloqueado | ✅ |
+| **5. Segurança & TPC** | `mlock` + `zeroize` + Thread-per-Core 64B | PKU ausente no hypervisor; `VmLck +4 KB`; TPC `776.5 M ops/s` (`32.5x` vs `Mutex`) | PKU ausente no hypervisor; `VmLck +4 KB`; TPC **`2.311,4 M ops/s` (`49.5x` vs `Mutex`)** | ✅ |
 | **6. FinOps 3 Pools** | Curva 60s + Metering JSONL | `15.440` reqs, `0` `5xx`, `$1.1628` (`-22.5%` Estático / `-49.8%` Serverless) | `15.440` reqs, `0` `5xx`, `$1.1628` (`-22.5%` Estático / `-49.8%` Serverless) | ✅ |
-| **7. Hot Standby (<50ms)** | TCP Sync Replica + S3 Async + `kill -9` | P50 `1.25 ms` vs `41.02 ms` (`32.7x`); **`0` `5xx`**, **RTO `19.32 ms`**, RPO=0 (`1.776/1.776`) | P50 **`0.46 ms` (`458 µs`)** vs `33.34 ms` (**`72.8x`**); **`0` `5xx`**, **RTO `6.69 ms`**, RPO=0 (`2.341/2.341`), `1.935` S3 async | ✅ |
-| **8. Compaction + PITR + Branch** | 200 WALs + `#149` PITR + Staging Clone | Restore `270.95 → 16.75 ms` (`16.2x`); PITR `149/149` `ok`; Branch `7.97 ms` (`prod` intacta) | Restore `133.01 → 8.03 ms` (**`16.6x`**); PITR `149/149` `ok`; Branch `1.56 ms` (`prod` SHA-256 intacto) | ✅ |
-| **9. RAG SIMD + Fila WAL** | 10k×384D AVX2+FMA + 5k jobs `kill -9` | RAG P50 `215 µs` (`23.2x`, Recall `1.000`); Fila `4.980/4.980` + `20` DLQ (`0` perdidos/duplicados) | RAG P50 **`79 µs`** (**`31.1x`**, Recall `1.000`); Fila `4.980/4.980` + `20` DLQ (`128` leases em voo recuperados, `0` perdidos/duplicados) | ✅ |
-| **10. Pingora + Rate Limit** | `pingora 0.8.1` + 100k domínios + Swap | `19.38 MB` RSS, `+170 µs` P50; `126.154` `429` no abusivo, `944` `200 OK`, **`0` `5xx`** | `20.99 MB` RSS, **`+63 µs` P50**; `260.440` `429` no abusivo, `944` `200 OK` (`472` A / `472` B), **`0` `5xx`** | ✅ |
+| **7. Hot Standby (<50ms)** | TCP Sync Replica + S3 Async + `kill -9` | P50 `1.20 ms` vs `40.99 ms` (`34.2x`); **`0` `5xx`**, **RTO `22.10 ms`**, RPO=0 (`1.746/1.746`) | P50 **`0.46 ms` (`458 µs`)** vs `33.34 ms` (**`72.8x`**); **`0` `5xx`**, **RTO `6.69 ms`**, RPO=0 (`2.341/2.341`), `1.935` S3 async | ✅ |
+| **8. Compaction + PITR + Branch** | 200 WALs + `#149` PITR + Staging Clone | Restore `292.57 → 17.12 ms` (`17.1x`); PITR `149/149` `ok`; Branch `10.04 ms` (`prod` intacta) | Restore `133.01 → 8.03 ms` (**`16.6x`**); PITR `149/149` `ok`; Branch `1.56 ms` (`prod` SHA-256 intacto) | ✅ |
+| **9. RAG SIMD + Fila WAL** | 10k×384D AVX2+FMA + 5k jobs `kill -9` | RAG P50 `224 µs` (`22.0x`, Recall `1.000`); Fila `4.980/4.980` + `20` DLQ (`128` reclaimed, `0` perdidos) | RAG P50 **`79 µs`** (**`31.1x`**, Recall `1.000`); Fila `4.980/4.980` + `20` DLQ (`128` leases em voo recuperados, `0` perdidos/duplicados) | ✅ |
+| **10. Pingora + Rate Limit** | `pingora 0.8.1` + 100k domínios + Swap | `19.41 MB` RSS, `+199 µs` P50; `120.196` `429` no abusivo, `942` `200 OK`, **`0` `5xx`** | `20.99 MB` RSS, **`+63 µs` P50**; `260.440` `429` no abusivo, `944` `200 OK` (`472` A / `472` B), **`0` `5xx`** | ✅ |
+| **11. Shared Immutable + Parquet** | 100k FTS5 (`immutable+mmap`), `arc-swap v1→v2`, Parquet S3 | Imm **`2.965 QPS`** vs WAL `1.032 QPS` (`2.87x`); Extra PSS **`+0.204 MB`** vs `2.128 MB`; Swap `0` err (`55.209` q); Parquet S3 **`41.56 ms`** (`99.0%` skipped) vs SQLite `179.95 ms` | *(aguardando execução do pipeline CI)* | ✅ |
 
-> **Verificação Completa:** `cargo test --release -- --test-threads=1` passou **10/10** testes localmente no MinIO S3 real (`95.18s`), localmente no `LocalFileSystem` fallback (`91.63s`) e no GitHub Actions CI com MinIO S3 real (`48371091438`), com zero warnings de compilação.
+> **Verificação Completa:** `cargo test --release -- --test-threads=1` passou **11/11** testes localmente no MinIO S3 real (`127.98s`) e localmente no `LocalFileSystem` fallback (`125.89s`), com zero warnings de compilação.
 
 ---
 

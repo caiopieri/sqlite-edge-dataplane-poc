@@ -55,6 +55,60 @@ pub fn trim_allocator() {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SmapsRollup {
+    pub rss_kb: u64,
+    pub pss_kb: u64,
+    pub pss_anon_kb: u64,
+    pub pss_file_kb: u64,
+    pub private_dirty_kb: u64,
+    pub shared_clean_kb: u64,
+}
+
+impl SmapsRollup {
+    pub fn read() -> Self {
+        let mut s = Self::default();
+        if let Ok(text) = fs::read_to_string("/proc/self/smaps_rollup") {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("Rss:") {
+                    s.rss_kb = parse_kb(rest);
+                } else if let Some(rest) = line.strip_prefix("Pss:") {
+                    s.pss_kb = parse_kb(rest);
+                } else if let Some(rest) = line.strip_prefix("Pss_Anon:") {
+                    s.pss_anon_kb = parse_kb(rest);
+                } else if let Some(rest) = line.strip_prefix("Pss_File:") {
+                    s.pss_file_kb = parse_kb(rest);
+                } else if let Some(rest) = line.strip_prefix("Private_Dirty:") {
+                    s.private_dirty_kb = parse_kb(rest);
+                } else if let Some(rest) = line.strip_prefix("Shared_Clean:") {
+                    s.shared_clean_kb = parse_kb(rest);
+                }
+            }
+            return s;
+        }
+        let fallback = ProcMemStats::read();
+        s.rss_kb = fallback.vm_rss_kb;
+        s.pss_kb = fallback.vm_rss_kb;
+        s
+    }
+
+    pub fn rss_mb(&self) -> f64 {
+        self.rss_kb as f64 / 1024.0
+    }
+
+    pub fn pss_mb(&self) -> f64 {
+        self.pss_kb as f64 / 1024.0
+    }
+
+    pub fn pss_file_mb(&self) -> f64 {
+        self.pss_file_kb as f64 / 1024.0
+    }
+
+    pub fn pss_anon_mb(&self) -> f64 {
+        self.pss_anon_kb as f64 / 1024.0
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LatencyStats {
     pub count: u64,
     pub min_us: u64,

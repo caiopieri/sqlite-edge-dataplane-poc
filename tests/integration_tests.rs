@@ -215,3 +215,59 @@ fn test_stage10_pingora_edge_proxy_rate_limiter_and_live_swap() {
     assert_eq!(rep.flood_abusive_5xx, 0);
     assert!(rep.live_swap_zero_5xx_verified);
 }
+
+#[tokio::test]
+async fn test_stage11_shared_immutable_dataset_arcswap_and_parquet() {
+    use sqlite_edge_dataplane_poc::stage11_shared_immutable::run_stage11;
+    use sqlite_edge_dataplane_poc::storage::{build_object_store, StorageConfig};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = StorageConfig::from_env_or_local(tmp.path().join("obj_store"));
+    let (store, backend) = build_object_store(&cfg).await.unwrap();
+    let metering_path = tmp.path().join("metering_stage11.jsonl");
+    let rep = run_stage11(tmp.path(), &store, &backend, &metering_path)
+        .await
+        .unwrap();
+
+    assert_eq!(rep.sealed.v1_rows, 100_000);
+    assert!(rep.sealed.v1_sha256_match);
+    assert!(rep.sealed.v1_no_wal_or_shm_files);
+    assert_eq!(rep.sealed.v1_integrity_check, "ok");
+    assert!(rep.sealed.v1_mmap_size_active > 0);
+
+    assert!(rep.read_benchmark.immutable_mmap_total_queries > 0);
+    assert!(rep.read_benchmark.wal_std_total_queries > 0);
+
+    assert!(
+        rep.ram_sharing.immutable_extra_pss_per_client_mb
+            < rep.ram_sharing.wal_std_extra_pss_per_client_mb,
+        "expected immutable extra PSS ({:.4} MB) < wal std ({:.4} MB)",
+        rep.ram_sharing.immutable_extra_pss_per_client_mb,
+        rep.ram_sharing.wal_std_extra_pss_per_client_mb
+    );
+    assert!(
+        rep.ram_sharing.immutable_extra_pss_file_mb < 2.0,
+        "expected shared file page cache delta < 2.0 MB, got {:.4} MB",
+        rep.ram_sharing.immutable_extra_pss_file_mb
+    );
+
+    let swap = &rep.zero_downtime_swap;
+    assert_eq!(swap.v2_rows, 110_000);
+    assert_eq!(swap.swap_errors, 0);
+    assert_eq!(swap.lock_blocked_errors, 0);
+    assert!(swap.v1_queries_served > 0);
+    assert!(swap.v2_queries_served > 0);
+    assert!(swap.v2_new_records_verified_queries > 0);
+    assert!(swap.metering_schema_valid);
+    assert_eq!(swap.metering_total_db_reads, swap.total_queries);
+
+    let pq = &rep.parquet_analytics;
+    assert_eq!(pq.groups_verified, 100);
+    assert!(pq.results_exact_match);
+    assert!(
+        pq.parquet_s3_bytes_fetched_per_query < pq.parquet_file_bytes,
+        "expected projection pushdown bytes ({}) < full parquet bytes ({})",
+        pq.parquet_s3_bytes_fetched_per_query,
+        pq.parquet_file_bytes
+    );
+}
