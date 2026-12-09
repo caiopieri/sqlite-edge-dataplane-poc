@@ -122,3 +122,96 @@ fn test_stage6_finops_3pool_scheduler_and_metering_jsonl() {
     assert!(rep.hybrid_total_cost_usd < rep.static_overprovisioned_cost_usd);
     assert!(rep.hybrid_total_cost_usd < rep.pure_serverless_cost_usd);
 }
+
+#[test]
+fn test_stage7_hot_standby_sync_replica_and_sub50ms_failover() {
+    use sqlite_edge_dataplane_poc::stage7_hot_standby::{run_stage7_hot_standby, Stage7Binaries};
+    use sqlite_edge_dataplane_poc::storage::StorageConfig;
+    use std::path::PathBuf;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = StorageConfig::from_env_or_local(tmp.path().join("obj_store"));
+    let bins = Stage7Binaries {
+        hot_standby_node: PathBuf::from(env!("CARGO_BIN_EXE_hot_standby_node")),
+        hot_edge_router: PathBuf::from(env!("CARGO_BIN_EXE_hot_edge_router")),
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let rep = rt.block_on(run_stage7_hot_standby(tmp.path(), &cfg, &bins)).unwrap();
+
+    assert!(rep.failover_total_writes > 0);
+    assert_eq!(rep.failover_err_5xx, 0);
+    assert!(rep.rto_under_50ms, "expected RTO < 50ms, got {:.2}ms", rep.rto_first_write_on_node_b_ms);
+    assert!(rep.rpo_zero_verified);
+    assert!(rep.node_b_all_integrity_ok);
+    assert!(rep.hot_replica_latency.p50_us < rep.s3_sync_wan_latency.p50_us);
+    assert_eq!(rep.s3_async_errors, 0);
+    assert!(rep.s3_async_segments_uploaded > 0);
+}
+
+#[tokio::test]
+async fn test_stage8_compaction_pitr_time_travel_and_branching() {
+    use sqlite_edge_dataplane_poc::stage8_pitr_branch::run_stage8;
+    use sqlite_edge_dataplane_poc::storage::{build_object_store, StorageConfig};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = StorageConfig::from_env_or_local(tmp.path().join("obj_store"));
+    let (store, backend) = build_object_store(&cfg).await.unwrap();
+    let rep = run_stage8(tmp.path(), &store, &backend).await.unwrap();
+
+    assert_eq!(rep.wal_segments_generated, 200);
+    assert!(rep.compaction_sha256_match);
+    assert!(rep.restore_after_compaction_ms < rep.restore_before_compaction_ms);
+    assert_eq!(rep.pitr_restored_rows, rep.pitr_expected_rows);
+    assert_eq!(rep.pitr_integrity_check, "ok");
+    assert_eq!(rep.seq200_post_delete_rows, 50);
+    assert_eq!(rep.prod_untouched_rows_verified, 50);
+    assert!(rep.prod_sha256_unchanged);
+    assert!(rep.branch_staging_rows_after_mutations > rep.pitr_restored_rows);
+}
+
+#[test]
+fn test_stage9_embedded_rag_simd_and_durable_queue_kill9() {
+    use sqlite_edge_dataplane_poc::stage9_rag_queue::run_stage9;
+    use sqlite_edge_dataplane_poc::storage::StorageConfig;
+    use std::path::PathBuf;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = StorageConfig::from_env_or_local(tmp.path().join("obj_store"));
+    let queue_bin = PathBuf::from(env!("CARGO_BIN_EXE_queue_node"));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let rep = rt.block_on(run_stage9(tmp.path(), &cfg, &queue_bin)).unwrap();
+
+    assert_eq!(rep.rag.num_vectors, 10_000);
+    assert_eq!(rep.rag.dimensions, 384);
+    assert!(rep.rag.recall_at_5 >= 0.99);
+
+    let q = &rep.durable_queue_failover;
+    assert_eq!(q.total_jobs_enqueued, 5_000);
+    assert_eq!(q.lost_jobs, 0);
+    assert_eq!(q.duplicate_completions, 0);
+    assert_eq!(q.final_completed, q.expected_completed);
+    assert_eq!(q.final_dead_letter, q.expected_dead_letter);
+    assert_eq!(q.final_pending, 0);
+    assert_eq!(q.final_leased, 0);
+    assert!(q.backoff_retries_executed > 0);
+    assert_eq!(q.node_b_integrity_check, "ok");
+}
+
+#[test]
+fn test_stage10_pingora_edge_proxy_rate_limiter_and_live_swap() {
+    use sqlite_edge_dataplane_poc::stage10_pingora::run_stage10;
+    use std::path::PathBuf;
+
+    let tmp = TempDir::new().unwrap();
+    let pingora_bin = PathBuf::from(env!("CARGO_BIN_EXE_pingora_edge"));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let rep = rt.block_on(run_stage10(tmp.path(), &pingora_bin)).unwrap();
+
+    assert_eq!(rep.num_domains, 100_000);
+    assert!(rep.flood_normal_requests > 0);
+    assert_eq!(rep.flood_normal_5xx, 0);
+    assert_eq!(rep.flood_normal_429, 0);
+    assert!(rep.flood_abusive_429 > 0);
+    assert_eq!(rep.flood_abusive_5xx, 0);
+    assert!(rep.live_swap_zero_5xx_verified);
+}

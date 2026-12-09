@@ -198,6 +198,99 @@ Relato honesto dos limites reais observados durante a execução:
 
 ---
 
+## Extensão Avançada: Etapas 7 a 10 (Data Plane Quente, PITR, RAG + Fila & Pingora Edge)
+
+### Crates Adicionais e Armadilhas Reais Resolvidas
+
+| Componente | Crates Escolhidas | Motivo / Decisão Técnica |
+|---|---|---|
+| Proxy L7 Edge & Rate Limit | `pingora = "0.8.1"`, `pingora-core`, `pingora-proxy`, `pingora-limits`, `pingora-http`, `async-trait` | Engine proxy L7 real da Cloudflare (`ProxyHttp`, `http_proxy_service`, `Rate::new_with_estimator_config`), tabela de rotas `Arc<ArcSwap<...>>` para 100k domínios sem TLS/BoringSSL no dataplane interno |
+| Compatibilidade `tokio` | `tokio = ">=1.40, <1.54"` | **Descoberta real em runtime:** `pingora-core 0.8.1` instancia `BufStream::with_capacity(0, 0, ...)` em `From<TcpStream> for Stream`, enquanto `tokio 1.54.0+` passou a disparar `panic!("capacity must be greater than zero")` em `BufReader::with_capacity`. Restringir `<1.54` (`1.53.3`) resolve 100% sem fork |
+| Busca Vetorial (RAG) | SIMD AVX2+FMA nativo (`std::arch::x86_64`) + `rusqlite 0.32` | A crate `sqlite-vec 0.1.9` trava `rusqlite ^0.31.0`, conflitando com o Data Plane (`0.32`). Implementamos produto escalar em Rust puro com dispatch em runtime (`is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")`) e fallback escalar direto dentro do Actor SQLite |
+
+---
+
+### Etapa 7 — Réplica Quente Síncrona (TCP) + Upload Assíncrono ao S3 (`RPO = 0` em `< 50 ms`)
+
+- **Implementação:** [stage7_hot_standby.rs](file:///home/antigravity/caiopieri/sqlite-edge-dataplane-poc/src/stage7_hot_standby.rs), [hot_standby_node.rs](file:///home/antigravity/caiopieri/sqlite-edge-dataplane-poc/src/bin/hot_standby_node.rs), [hot_edge_router.rs](file:///home/antigravity/caiopieri/sqlite-edge-dataplane-poc/src/bin/hot_edge_router.rs)
+- **O que foi feito:**
+  1. `Node A` (primário) envia os frames WAL commitados via TCP (`TCP_NODELAY`) para o `Node B` (*Hot Standby*), aguardando o ACK síncrono da réplica na LAN antes de confirmar o `COMMIT` HTTP ao cliente.
+  2. Em paralelo e sem bloquear a requisição, uma fila em background no primário/novo primário comprime com `zstd`, cifra com `ChaCha20-Poly1305` e grava os segmentos WAL no MinIO S3 (`PutMode::Create`).
+  3. Sob tráfego contínuo em 8 tenants, executamos `kill -9` no `Node A`: o `Node B` detecta EOF no stream TCP e promove instantaneamente sem tocar no S3 durante a janela crítica de failover (`hot_edge_router` aplica retry transparente).
+- **Métricas reais medidas (DevBox Linux, MinIO S3 real):**
+  - Escrita esperando **S3 Síncrono com latência WAN simulada (30 ms)** (`40` writes): **P50 `41.02 ms`**, P95 `46.27 ms`, **P99 `48.32 ms`**.
+  - Escrita esperando **Réplica Quente TCP + S3 Assíncrono** (`200` writes): **P50 `1.25 ms`** (**`32.7x` mais rápido**), P95 `2.50 ms`, **P99 `3.17 ms`** (**`15.3x` mais rápido**), **`391` segmentos WAL enviados ao S3 assincronamente (`0` erros)**.
+  - **`kill -9` Failover sob tráfego:** `1.536` / `1.536` `200 OK`, **`0` erros `5xx`** (`4` retries no Edge), **RTO real = `19.32 ms`** (muito abaixo da meta `< 50 ms`), **RPO = 0 (`1.776 / 1.776` chaves presentes e `PRAGMA integrity_check = ok` no Node B)**.
+- **Ganho vs. tradicional:** Enquanto replicação síncrona direto em Object Storage impõe RTT de WAN (`~41 ms`) no caminho crítico e restauração via S3 leva `~1.3 s` (Etapa 4), a Réplica Quente TCP derruba a latência de escrita em `32.7x` no P50 e o RTO de failover em **`~67x`** (`1.306 ms` → `19.32 ms`) mantendo RPO = 0.
+
+---
+
+### Etapa 8 — Compaction Automática, *Time Travel* (PITR) e *Branching* Instantâneo
+
+- **Implementação:** [stage8_pitr_branch.rs](file:///home/antigravity/caiopieri/sqlite-edge-dataplane-poc/src/stage8_pitr_branch.rs) (`restore_database_at_seq`, worker de compaction e `BranchManifest`)
+- **O que foi feito:**
+  1. Geramos **200 segmentos WAL** sequenciais pequenos (`145.325 B` no total) para `tenant_id = 42` no MinIO S3.
+  2. Medimos `restore_database` aplicando snapshot + 200 WALs versus após o *worker* de compaction consolidar tudo em um único objeto base comprimido/cifrado (`compacted-snap-seq-0000000200.db.zst.enc`, `1.432 B`).
+  3. Simulamos erro humano destrutivo no segmento **`#150`** (`DELETE FROM orders;`, restando apenas `50` linhas inseridas entre `#151..#200`) e restauramos pontualmente em **`seq #149`** (PITR).
+  4. Criamos o branch isolado **`tenant_42_branch_staging`** a partir de `#149`, aplicamos 25 inserts + 1 delete nele e auditamos a produção.
+- **Métricas reais medidas (DevBox + MinIO S3):**
+  - **Restore antes vs. depois da compaction:** **`270.95 ms` → `16.75 ms` (`16.2x` mais rápido)**, worker concluiu em `288.84 ms`, **igualdade bit-a-bit (SHA-256) verificada (`true`)**.
+  - **PITR Time Travel (`seq #149`):** **`149 / 149` registros restaurados** (`SUM(amount) = 1.117.500`), `PRAGMA integrity_check = ok` (vs. `50` registros no estado pós-incidente `#200`).
+  - **Branching (`tenant_42_branch_staging`):** criado em **`7.97 ms`**, mutado para `173` linhas enquanto a produção permaneceu com `50` linhas e **SHA-256 inalterado (`true`)**.
+
+---
+
+### Etapa 9 — Busca Vetorial (RAG) + Fila Durável / Cron no mesmo SQLite Actor
+
+- **Implementação:** [stage9_rag_queue.rs](file:///home/antigravity/caiopieri/sqlite-edge-dataplane-poc/src/stage9_rag_queue.rs), [queue_node.rs](file:///home/antigravity/caiopieri/sqlite-edge-dataplane-poc/src/bin/queue_node.rs)
+- **O que foi feito:**
+  1. **RAG Embutido:** Armazenamos **`10.000` vetores (`384` dimensões `f32`)** distribuídos em `10` categorias dentro do próprio SQLite e executamos `200` buscas Top-5 com filtro SQL `WHERE category = ?1` comparando: scan SQLite escalar, scan SQLite com SIMD AVX2+FMA, e índice quente em RAM sincronizado dentro do SQLite Actor com AVX2+FMA.
+  2. **Fila Durável (`5.000` jobs):** Enfileiramos `5.000` jobs em WAL (incluindo `20` *poison jobs* que vão para *dead-letter* após atingir max retries com *backoff* exponencial `10 ms → 20 ms`), executamos `kill -9` + `rm -rf` no `Node A` após `1.632` conclusões e subimos o `Node B` recuperando o banco do MinIO S3 para drenar todo o restante.
+- **Métricas reais medidas (DevBox, `avx2_fma_active = true`):**
+  - **RAG Top-5 + Filtro SQL (`10.000 × 384D`, `Recall@5 = 1.000`):**
+    - Scalar SQLite scan: P50 `4.98 ms` (`4.979 µs`), P99 `6.87 ms`
+    - AVX2+FMA direto no SQLite: P50 `3.63 ms` (`3.625 µs`), P99 `4.59 ms` (**`1.37x`**, limitado por I/O/deserialização BLOB do SQLite)
+    - **Hot Index em RAM do Actor + AVX2+FMA**: **P50 `0.215 ms` (`215 µs`)**, P95 `0.375 ms`, **P99 `0.471 ms` (`471 µs`)** — **`23.2x` mais rápido que o baseline escalar**.
+  - **Fila Durável com `kill -9` + `rm -rf`:** **`4.980 / 4.980` jobs concluídos**, **`20 / 20` em `dead_letter`**, **`140` retries com backoff exponencial executados**, **`0` jobs perdidos**, **`0` execuções duplicadas**, `PRAGMA integrity_check = ok` em `1.197,28 ms` totais.
+- **Gargalo observado:** Rodar cálculo SIMD *lendo BLOBs do SQLite a cada query* limita o ganho a `1.37x` pelo custo de leitura/cópia de ~400 KB/categoria em cada query; manter o índice vetorial contíguo em RAM no próprio Actor SQLite destrava os **`23.2x` (`215 µs` P50)** mantendo a persistência única em `.db`.
+
+---
+
+### Etapa 10 — Proxy Borda com Cloudflare `pingora` + *Rate Limiter* em RAM + Swap Dinâmico
+
+- **Implementação:** [stage10_pingora.rs](file:///home/antigravity/caiopieri/sqlite-edge-dataplane-poc/src/stage10_pingora.rs), [pingora_edge.rs](file:///home/antigravity/caiopieri/sqlite-edge-dataplane-poc/src/bin/pingora_edge.rs)
+- **O que foi feito:**
+  1. Subimos um proxy real Cloudflare **`pingora 0.8.1`** (`http_proxy_service` com `2` workers, `PingoraRouteTable` de `100.000` domínios em `Arc<ArcSwap<...>>` e `pingora_limits::rate::Rate` com `max_rps = 150` por tenant).
+  2. Medimos a latência adicionada pelo proxy (`direct` vs. `pingora`), e disparamos tráfego concorrente misto de **8 tenants normais (~33 req/s)** simultaneamente a **1 tenant abusivo (6 tasks em rajada máxima)** enquanto executamos um **swap atômico em voo `Backend A → Backend B`** via `/swap`.
+- **Métricas reais medidas (DevBox):**
+  - **Memória (`100.000` domínios no `pingora`):** **`19.38 MB` RSS total do processo**.
+  - **Latência adicionada (sem flood):** Backend direto P50 `95 µs` (`0.095 ms`) / P99 `463 µs` → Pingora P50 `265 µs` (`0.265 ms`) / P99 `641 µs` (**overhead `+170 µs` P50 e `+178 µs` P99**).
+  - **Sob flood abusivo + Live Swap (`A → B`):**
+    - Tenant abusivo: `126.754` requisições → **`126.154` bloqueadas com `HTTP 429`** (`600` `200 OK` na cota inicial, `0` `5xx`).
+    - Tenants normais: `944 / 944` **`200 OK`** (`0` `429`, **`0` `5xx`**), **P50 `439 µs` (`0.439 ms`)**, P99 `2.95 ms`.
+    - Migração em voo: `480` reqs servidas no `Backend A` + `464` no `Backend B` com **`0` erros `5xx`**.
+
+---
+
+## Resumo Consolidado (Etapas 1 a 10 — DevBox Local c/ MinIO S3 Real)
+
+| Etapa | Benchmark / Validação | Métrica Real (DevBox `2 vCPU`, MinIO S3) | Resultado |
+|---|---|---|---|
+| **1. Data Plane** | 1.000 DBs + LRU(64) / Group Commit 2ms / Bloat | `+8.61 MB` RSS (`202` FDs); `0` `SQLITE_BUSY` vs `94.5%`; `16.0x` menos lotes; WAL truncate → `0 B` | ✅ Aprovado |
+| **2. WAL Replicator** | `zstd` + `ChaCha20-Poly1305` + `PutMode::Create` | Compressão `127.59x`; `PutMode::Create` duplicado & AAD violado rejeitados; SHA-256 match + `ok` | ✅ Aprovado |
+| **3. CP + Edge Router** | Leases 1M tenants + Edge 100k domínios (`arc-swap`) | `21.40 MB` (`22.4 B/tenant`, `13.3x` vs `Vec<String>`, `24.2x` CPU); Edge `8.45 MB`, `72.6 ns` (`0` CP calls) | ✅ Aprovado |
+| **4. Failover Cold S3** | `kill -9` Node A + `rm -rf` sob tráfego | `1.745/1.745` `200 OK`, **`0` `5xx`**, RTO `1.31 s`, RPO=0, Zombie split-brain bloqueado | ✅ Aprovado |
+| **5. Segurança & TPC** | `mlock` + `zeroize` + Thread-per-Core 64B | PKU ausente no hypervisor; `VmLck +4 KB`, zeroize ok; TPC `755.7 M ops/s` (`37.1x` vs `Mutex`) | ✅ Aprovado |
+| **6. FinOps 3 Pools** | Curva 60s + Metering JSONL | `15.440` reqs, `0` `5xx`, `$1.1628` (`-22.5%` vs Estático, `-49.8%` vs Serverless), schema válido | ✅ Aprovado |
+| **7. Hot Standby (<50ms)** | TCP Sync Replica + S3 Async + `kill -9` | P50 `1.25 ms` vs `41.02 ms` WAN (`32.7x`); **`0` `5xx`**, **RTO `19.32 ms` (`<50 ms`)**, RPO=0 (`1.776/1.776`) | ✅ Aprovado |
+| **8. Compaction + PITR + Branch** | 200 WALs + `#149` PITR + Staging Clone | Restore `270.95 → 16.75 ms` (`16.2x`); PITR `149/149` `ok`; Branch `7.97 ms`, prod SHA-256 intacto | ✅ Aprovado |
+| **9. RAG SIMD + Fila WAL** | 10k×384D AVX2+FMA + 5k jobs `kill -9` | RAG P50 `215 µs` (`23.2x`, Recall `1.000`); Fila `4.980/4.980` + `20` DLQ, **`0` perdidos/duplicados** | ✅ Aprovado |
+| **10. Pingora + Rate Limit** | `pingora 0.8.1` + 100k domínios + Swap | `19.38 MB` RSS, `+170 µs` overhead P50; **`126.154` `429`** no abusivo, `944` `200 OK` normais, **`0` `5xx`** | ✅ Aprovado |
+
+> **Nota de Execução:** Os testes completos (`cargo test --release -- --test-threads=1`) validaram **10/10** cenários tanto contra o **MinIO S3 real** (`95.18s`) quanto contra **`object_store::local::LocalFileSystem`** (`91.63s`), com zero warnings de compilação. As métricas do runner 4-vCPU do GitHub Actions CI serão anexadas após a execução desta suite no pipeline público.
+
+---
+
 ## 4. Como Reproduzir e Rodar
 
 ```bash

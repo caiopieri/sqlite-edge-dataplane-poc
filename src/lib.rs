@@ -1,8 +1,12 @@
 pub mod metrics;
+pub mod stage10_pingora;
 pub mod stage1_dataplane;
 pub mod stage2_wal_rep;
 pub mod stage3_cp_edge;
 pub mod stage4_failover;
 pub mod stage5_mpk_tpc;
 pub mod stage6_finops;
+pub mod stage7_hot_standby;
+pub mod stage8_pitr_branch;
+pub mod stage9_rag_queue;
 pub mod storage;

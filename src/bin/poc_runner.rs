@@ -10,11 +10,21 @@ use sqlite_edge_dataplane_poc::stage4_failover::{
 };
 use sqlite_edge_dataplane_poc::stage5_mpk_tpc::{run_stage5, Stage5Report};
 use sqlite_edge_dataplane_poc::stage6_finops::{run_stage6, Stage6Report};
+use sqlite_edge_dataplane_poc::stage7_hot_standby::{
+    run_stage7_hot_standby, Stage7Binaries, Stage7Report,
+};
+use sqlite_edge_dataplane_poc::stage8_pitr_branch::{run_stage8, Stage8Report};
+use sqlite_edge_dataplane_poc::stage9_rag_queue::{
+    discover_queue_node_bin, run_stage9, Stage9Report,
+};
+use sqlite_edge_dataplane_poc::stage10_pingora::{
+    discover_pingora_edge_bin, run_stage10, Stage10Report,
+};
 use sqlite_edge_dataplane_poc::storage::{build_object_store, StorageConfig};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
-#[command(name = "poc_runner", about = "SQLite Edge Data Plane 6-Stage PoC Runner")]
+#[command(name = "poc_runner", about = "SQLite Edge Data Plane 10-Stage PoC Runner")]
 struct Args {
     #[arg(long, default_value_t = false)]
     all: bool,
@@ -54,6 +64,10 @@ struct FullReport {
     stage4: Option<Stage4Report>,
     stage5: Option<Stage5Report>,
     stage6: Option<Stage6Report>,
+    stage7: Option<Stage7Report>,
+    stage8: Option<Stage8Report>,
+    stage9: Option<Stage9Report>,
+    stage10: Option<Stage10Report>,
 }
 
 fn format_markdown_summary(rep: &FullReport) -> String {
@@ -193,8 +207,124 @@ fn format_markdown_summary(rep: &FullReport) -> String {
             s6.hybrid_total_cost_usd, s6.static_overprovisioned_cost_usd, s6.savings_vs_static_pct, s6.pure_serverless_cost_usd, s6.savings_vs_pure_serverless_pct
         ));
         s.push_str(&format!(
-            "- **Metering JSONL**: `{}` registros em `{}`, schema valid `{}`\n",
+            "- **Metering JSONL**: `{}` registros em `{}`, schema valid `{}`\n\n",
             s6.metering_records_count, s6.metering_jsonl_path, s6.metering_schema_valid
+        ));
+    }
+
+    if let Some(s7) = &rep.stage7 {
+        s.push_str("## Etapa 7 — Réplica Quente Síncrona (TCP) + Upload Assíncrono ao S3\n");
+        s.push_str(&format!(
+            "- **S3 Síncrono WAN (`{} ms`)**: P50 `{:.2} ms`, P99 `{:.2} ms` ({} writes)\n",
+            s7.s3_wan_delay_ms,
+            s7.s3_sync_wan_latency.p50_us as f64 / 1000.0,
+            s7.s3_sync_wan_latency.p99_us as f64 / 1000.0,
+            s7.s3_sync_wan_writes
+        ));
+        s.push_str(&format!(
+            "- **Réplica Quente Síncrona + S3 Async**: P50 `{:.2} ms` ({:.1}x faster), P99 `{:.2} ms` ({:.1}x faster), S3 async uploaded `{}` (errors `{}`)\n",
+            s7.hot_replica_latency.p50_us as f64 / 1000.0,
+            s7.write_p50_speedup_ratio,
+            s7.hot_replica_latency.p99_us as f64 / 1000.0,
+            s7.write_p99_speedup_ratio,
+            s7.s3_async_segments_uploaded,
+            s7.s3_async_errors
+        ));
+        s.push_str(&format!(
+            "- **`kill -9` Failover**: `{}` 200 OK, `{}` 5xx, RTO `{:.2} ms` (`<50ms = {}`, promo interna `{} us`), RPO=0 (`{}/{}`), integrity `{}`\n\n",
+            s7.failover_ok_200,
+            s7.failover_err_5xx,
+            s7.rto_first_write_on_node_b_ms,
+            s7.rto_under_50ms,
+            s7.node_b_promote_internal_us,
+            s7.confirmed_keys_present_on_node_b,
+            s7.confirmed_keys_total,
+            s7.node_b_all_integrity_ok
+        ));
+    }
+
+    if let Some(s8) = &rep.stage8 {
+        s.push_str("## Etapa 8 — Compaction Automática, PITR Time Travel & Branching\n");
+        s.push_str(&format!(
+            "- **Compaction (`{} WALs`)**: Restore antes `{:.2} ms` vs depois `{:.2} ms` (**{:.1}x faster**), worker `{:.2} ms`, SHA-256 match `{}`\n",
+            s8.wal_segments_generated,
+            s8.restore_before_compaction_ms,
+            s8.restore_after_compaction_ms,
+            s8.compaction_restore_speedup_ratio,
+            s8.compaction_worker_ms,
+            s8.compaction_sha256_match
+        ));
+        s.push_str(&format!(
+            "- **PITR Time Travel (`seq #{}` antes do DELETE `#150`)**: `{}/{}` linhas, `integrity_check={}` (pós-delete seq200 = `{}` linhas)\n",
+            s8.pitr_target_seq,
+            s8.pitr_restored_rows,
+            s8.pitr_expected_rows,
+            s8.pitr_integrity_check,
+            s8.seq200_post_delete_rows
+        ));
+        s.push_str(&format!(
+            "- **Branching (`{}`)**: criado em `{:.2} ms`, mutações staging `{}` linhas vs prod intacta `{}` linhas (`sha256_unchanged={}`)\n\n",
+            s8.branch_name,
+            s8.branch_create_ms,
+            s8.branch_staging_rows_after_mutations,
+            s8.prod_untouched_rows_verified,
+            s8.prod_sha256_unchanged
+        ));
+    }
+
+    if let Some(s9) = &rep.stage9 {
+        s.push_str("## Etapa 9 — RAG Vetorial Embutido (SIMD AVX2+FMA) + Fila Durável\n");
+        s.push_str(&format!(
+            "- **RAG (`{} x {}D`, AVX2+FMA={})**: Scalar DB P50 `{:.2} ms`, SIMD DB P50 `{:.2} ms` (`{:.2}x`), Hot Index SIMD P50 `{:.3} ms` / P99 `{:.3} ms` (`{:.1}x`), Recall@5 `{:.3}`\n",
+            s9.rag.num_vectors,
+            s9.rag.dimensions,
+            s9.rag.avx2_fma_active,
+            s9.rag.scalar_db_scan_latency.p50_us as f64 / 1000.0,
+            s9.rag.simd_db_scan_latency.p50_us as f64 / 1000.0,
+            s9.rag.simd_vs_scalar_speedup,
+            s9.rag.simd_hot_index_latency.p50_us as f64 / 1000.0,
+            s9.rag.simd_hot_index_latency.p99_us as f64 / 1000.0,
+            s9.rag.hot_index_vs_scalar_speedup,
+            s9.rag.recall_at_5
+        ));
+        let q = &s9.durable_queue_failover;
+        s.push_str(&format!(
+            "- **Fila Durável (`{} jobs`, `kill -9` + `rm -rf`)**: completed `{}/{}`, dead_letter `{}/{}`, backoff retries `{}`, reclaimed `{}`, lost `{}`, duplicates `{}`, ic `{}`\n\n",
+            q.total_jobs_enqueued,
+            q.final_completed,
+            q.expected_completed,
+            q.final_dead_letter,
+            q.expected_dead_letter,
+            q.backoff_retries_executed,
+            q.node_b_leases_reclaimed,
+            q.lost_jobs,
+            q.duplicate_completions,
+            q.node_b_integrity_check
+        ));
+    }
+
+    if let Some(s10) = &rep.stage10 {
+        s.push_str("## Etapa 10 — Proxy Borda Cloudflare `pingora` + Rate Limiter + ArcSwap Live\n");
+        s.push_str(&format!(
+            "- **`pingora` (`{}k` domínios, RSS `{:.2} MB`)**: Direct P50 `{:.3} ms` vs Pingora P50 `{:.3} ms` (overhead `+{:.0} us` P50 / `+{:.0} us` P99)\n",
+            s10.num_domains / 1000,
+            s10.pingora_rss_100k_domains_mb,
+            s10.direct_backend_latency.p50_us as f64 / 1000.0,
+            s10.pingora_clean_latency.p50_us as f64 / 1000.0,
+            s10.pingora_added_p50_us as f64,
+            s10.pingora_added_p99_us as f64
+        ));
+        s.push_str(&format!(
+            "- **Flood + Rate Limit + Live Swap (`A -> B`)**: Normal 200 `{}` (429=`{}`, 5xx=`{}`, P50 `{:.3} ms`), Abusivo 429 `{}` (5xx=`{}`), Hits A=`{}` B=`{}`, `zero_5xx={}`\n",
+            s10.flood_normal_200,
+            s10.flood_normal_429,
+            s10.flood_normal_5xx,
+            s10.flood_normal_latency.p50_us as f64 / 1000.0,
+            s10.flood_abusive_429,
+            s10.flood_abusive_5xx,
+            s10.normal_hits_backend_a,
+            s10.normal_hits_backend_b,
+            s10.live_swap_zero_5xx_verified
         ));
     }
     s
@@ -341,6 +471,90 @@ async fn main() -> Result<()> {
         None
     };
 
+    let stage7 = if should_run(7) {
+        println!("\n[Stage 7] Running Sync Hot Standby Replica (TCP) + Async S3 + <50ms Failover...");
+        let bins = Stage7Binaries::discover()?;
+        let r = run_stage7_hot_standby(&args.work_dir, &storage_cfg, &bins).await?;
+        println!(
+            "  Done: S3 WAN P50={:.2}ms vs HotReplica P50={:.2}ms ({:.1}x), 200={}, 5xx={}, RTO={:.2}ms (<50ms={}), RPO=0 ({}/{}), async_s3={}",
+            r.s3_sync_wan_latency.p50_us as f64 / 1000.0,
+            r.hot_replica_latency.p50_us as f64 / 1000.0,
+            r.write_p50_speedup_ratio,
+            r.failover_ok_200,
+            r.failover_err_5xx,
+            r.rto_first_write_on_node_b_ms,
+            r.rto_under_50ms,
+            r.confirmed_keys_present_on_node_b,
+            r.confirmed_keys_total,
+            r.s3_async_segments_uploaded
+        );
+        Some(r)
+    } else {
+        None
+    };
+
+    let stage8 = if should_run(8) {
+        println!("\n[Stage 8] Running Auto-Compaction (200 WALs), PITR Time Travel (#149) & Branching...");
+        let r = run_stage8(&args.work_dir, &store, &backend_label).await?;
+        println!(
+            "  Done: restore before={:.2}ms vs after={:.2}ms ({:.1}x), PITR rows={}/{} ({}), branch rows={}, prod_unchanged={}",
+            r.restore_before_compaction_ms,
+            r.restore_after_compaction_ms,
+            r.compaction_restore_speedup_ratio,
+            r.pitr_restored_rows,
+            r.pitr_expected_rows,
+            r.pitr_integrity_check,
+            r.branch_staging_rows_after_mutations,
+            r.prod_sha256_unchanged
+        );
+        Some(r)
+    } else {
+        None
+    };
+
+    let stage9 = if should_run(9) {
+        println!("\n[Stage 9] Running Embedded Vector RAG (10k x 384D AVX2+FMA) & Durable Queue (5k jobs + kill -9)...");
+        let qbin = discover_queue_node_bin()?;
+        let r = run_stage9(&args.work_dir, &storage_cfg, &qbin).await?;
+        let q = &r.durable_queue_failover;
+        println!(
+            "  Done: RAG Scalar P50={:.2}ms vs HotIndex SIMD P50={:.3}ms ({:.1}x, recall={:.3}); Queue {}/{} + {} DLQ, lost={}, dup={}",
+            r.rag.scalar_db_scan_latency.p50_us as f64 / 1000.0,
+            r.rag.simd_hot_index_latency.p50_us as f64 / 1000.0,
+            r.rag.hot_index_vs_scalar_speedup,
+            r.rag.recall_at_5,
+            q.final_completed,
+            q.expected_completed,
+            q.final_dead_letter,
+            q.lost_jobs,
+            q.duplicate_completions
+        );
+        Some(r)
+    } else {
+        None
+    };
+
+    let stage10 = if should_run(10) {
+        println!("\n[Stage 10] Running Cloudflare Pingora Edge Proxy + pingora-limits + Live ArcSwap (100k domains)...");
+        let pbin = discover_pingora_edge_bin()?;
+        let r = run_stage10(&args.work_dir, &pbin).await?;
+        println!(
+            "  Done: RSS={:.2}MB, Direct P50={:.3}ms vs Pingora P50={:.3}ms (+{}us), Normal 200={} 5xx={}, Abusive 429={}, Hits A={} B={}",
+            r.pingora_rss_100k_domains_mb,
+            r.direct_backend_latency.p50_us as f64 / 1000.0,
+            r.pingora_clean_latency.p50_us as f64 / 1000.0,
+            r.pingora_added_p50_us,
+            r.flood_normal_200,
+            r.flood_normal_5xx,
+            r.flood_abusive_429,
+            r.normal_hits_backend_a,
+            r.normal_hits_backend_b
+        );
+        Some(r)
+    } else {
+        None
+    };
+
     let full = FullReport {
         env,
         storage_backend: backend_label,
@@ -350,6 +564,10 @@ async fn main() -> Result<()> {
         stage4,
         stage5,
         stage6,
+        stage7,
+        stage8,
+        stage9,
+        stage10,
     };
 
     if let Some(p) = args.output_json.parent() {

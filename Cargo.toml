@@ -5,7 +5,8 @@ edition = "2021"
 
 [dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }
-tokio = { version = "1", features = ["full"] }
+# Pin <1.54 because pingora-core 0.8.1 calls BufStream::with_capacity(0, 0, ...) which panics on tokio >=1.54
+tokio = { version = ">=1.40, <1.54", features = ["full"] }
 object_store = { version = "0.11", features = ["aws"] }
 zstd = "0.13"
 chacha20poly1305 = "0.10"
@@ -31,6 +32,12 @@ clap = { version = "4", features = ["derive"] }
 futures = "0.3"
 rustc-hash = "2"
 tempfile = "3"
+pingora = { version = "0.8.1", features = ["proxy"] }
+pingora-core = "0.8.1"
+pingora-proxy = "0.8.1"
+pingora-limits = "0.8.1"
+pingora-http = "0.8.1"
+async-trait = "0.1"
 
 [[bin]]
 name = "poc_runner"
@@ -47,3 +54,19 @@ path = "src/bin/data_node.rs"
 [[bin]]
 name = "edge_router"
 path = "src/bin/edge_router.rs"
+
+[[bin]]
+name = "hot_standby_node"
+path = "src/bin/hot_standby_node.rs"
+
+[[bin]]
+name = "hot_edge_router"
+path = "src/bin/hot_edge_router.rs"
+
+[[bin]]
+name = "queue_node"
+path = "src/bin/queue_node.rs"
+
+[[bin]]
+name = "pingora_edge"
+path = "src/bin/pingora_edge.rs"
