@@ -272,22 +272,24 @@ Relato honesto dos limites reais observados durante a execução:
 
 ---
 
-## Resumo Consolidado (Etapas 1 a 10 — DevBox Local c/ MinIO S3 Real)
+## Resumo Consolidado (Etapas 1 a 10 — DevBox Local vs. GitHub Actions CI c/ MinIO S3 Real)
 
-| Etapa | Benchmark / Validação | Métrica Real (DevBox `2 vCPU`, MinIO S3) | Resultado |
-|---|---|---|---|
-| **1. Data Plane** | 1.000 DBs + LRU(64) / Group Commit 2ms / Bloat | `+8.61 MB` RSS (`202` FDs); `0` `SQLITE_BUSY` vs `94.5%`; `16.0x` menos lotes; WAL truncate → `0 B` | ✅ Aprovado |
-| **2. WAL Replicator** | `zstd` + `ChaCha20-Poly1305` + `PutMode::Create` | Compressão `127.59x`; `PutMode::Create` duplicado & AAD violado rejeitados; SHA-256 match + `ok` | ✅ Aprovado |
-| **3. CP + Edge Router** | Leases 1M tenants + Edge 100k domínios (`arc-swap`) | `21.40 MB` (`22.4 B/tenant`, `13.3x` vs `Vec<String>`, `24.2x` CPU); Edge `8.45 MB`, `72.6 ns` (`0` CP calls) | ✅ Aprovado |
-| **4. Failover Cold S3** | `kill -9` Node A + `rm -rf` sob tráfego | `1.745/1.745` `200 OK`, **`0` `5xx`**, RTO `1.31 s`, RPO=0, Zombie split-brain bloqueado | ✅ Aprovado |
-| **5. Segurança & TPC** | `mlock` + `zeroize` + Thread-per-Core 64B | PKU ausente no hypervisor; `VmLck +4 KB`, zeroize ok; TPC `755.7 M ops/s` (`37.1x` vs `Mutex`) | ✅ Aprovado |
-| **6. FinOps 3 Pools** | Curva 60s + Metering JSONL | `15.440` reqs, `0` `5xx`, `$1.1628` (`-22.5%` vs Estático, `-49.8%` vs Serverless), schema válido | ✅ Aprovado |
-| **7. Hot Standby (<50ms)** | TCP Sync Replica + S3 Async + `kill -9` | P50 `1.25 ms` vs `41.02 ms` WAN (`32.7x`); **`0` `5xx`**, **RTO `19.32 ms` (`<50 ms`)**, RPO=0 (`1.776/1.776`) | ✅ Aprovado |
-| **8. Compaction + PITR + Branch** | 200 WALs + `#149` PITR + Staging Clone | Restore `270.95 → 16.75 ms` (`16.2x`); PITR `149/149` `ok`; Branch `7.97 ms`, prod SHA-256 intacto | ✅ Aprovado |
-| **9. RAG SIMD + Fila WAL** | 10k×384D AVX2+FMA + 5k jobs `kill -9` | RAG P50 `215 µs` (`23.2x`, Recall `1.000`); Fila `4.980/4.980` + `20` DLQ, **`0` perdidos/duplicados** | ✅ Aprovado |
-| **10. Pingora + Rate Limit** | `pingora 0.8.1` + 100k domínios + Swap | `19.38 MB` RSS, `+170 µs` overhead P50; **`126.154` `429`** no abusivo, `944` `200 OK` normais, **`0` `5xx`** | ✅ Aprovado |
+> Pipeline CI verificado: **[GitHub Actions Run #48371091438](https://github.com/caiopieri/sqlite-edge-dataplane-poc/actions/runs/48371091438)** (`ubuntu-latest`, `AMD EPYC 9V74 4 vCPU`, `16 GB RAM`, `rustc 1.100.1`, `MinIO S3 Real`, **10/10** testes verdes + `--all` em `3m41s`).
 
-> **Nota de Execução:** Os testes completos (`cargo test --release -- --test-threads=1`) validaram **10/10** cenários tanto contra o **MinIO S3 real** (`95.18s`) quanto contra **`object_store::local::LocalFileSystem`** (`91.63s`), com zero warnings de compilação. As métricas do runner 4-vCPU do GitHub Actions CI serão anexadas após a execução desta suite no pipeline público.
+| Etapa | Benchmark / Validação | DevBox (`2 vCPU` Xeon, MinIO S3) | GitHub Actions CI (`4 vCPU` EPYC, MinIO S3) | Status |
+|---|---|---|---|---|
+| **1. Data Plane** | 1.000 DBs + LRU(64) / Group Commit 2ms / Bloat | `+8.61 MB` (`202` FDs); `0` `SQLITE_BUSY` vs `94.5%`; `16.0x` menos lotes; WAL → `0 B` | `+8.41 MB` (`205` FDs, `789.9 w/s`); `0` `SQLITE_BUSY` vs `95.4%`; `4.665 w/s`; WAL → `0 B` | ✅ |
+| **2. WAL Replicator** | `zstd` + `ChaCha20-Poly1305` + `PutMode::Create` | `127.59x` (`562 KB → 4.4 KB`); enc `53.3 MB/s`; PUT P50 `9.7 ms`; SHA-256 + `ok` | `127.59x`; enc `158.1 MB/s`; PUT P50 `1.12 ms`; duplicado & AAD rejeitados; `ok` | ✅ |
+| **3. CP + Edge Router** | Leases 1M tenants + Edge 100k domínios (`arc-swap`) | `21.40 MB` (`22.4 B/t`, `13.3x` RAM, `24.2x` CPU); Edge `8.45 MB`, `72.6 ns` (`0` CP) | `21.91 MB` (`23.0 B/t`, `13.0x` RAM, `38.7x` CPU); Edge `8.34 MB`, `26.2 ns` (`0` CP) | ✅ |
+| **4. Failover Cold S3** | `kill -9` Node A + `rm -rf` sob tráfego | `1.745/1.745` `200 OK`, **`0` `5xx`**, RTO `1.31 s`, RPO=0, Zombie bloqueado | `2.738/2.738` `200 OK`, **`0` `5xx`**, RTO `824 ms`, RPO=0, Zombie bloqueado | ✅ |
+| **5. Segurança & TPC** | `mlock` + `zeroize` + Thread-per-Core 64B | PKU ausente no hypervisor; `VmLck +4 KB`; TPC `755.7 M ops/s` (`37.1x` vs `Mutex`) | PKU ausente no hypervisor; `VmLck +4 KB`; TPC **`2.311,4 M ops/s` (`49.5x` vs `Mutex`)** | ✅ |
+| **6. FinOps 3 Pools** | Curva 60s + Metering JSONL | `15.440` reqs, `0` `5xx`, `$1.1628` (`-22.5%` Estático / `-49.8%` Serverless) | `15.440` reqs, `0` `5xx`, `$1.1628` (`-22.5%` Estático / `-49.8%` Serverless) | ✅ |
+| **7. Hot Standby (<50ms)** | TCP Sync Replica + S3 Async + `kill -9` | P50 `1.25 ms` vs `41.02 ms` (`32.7x`); **`0` `5xx`**, **RTO `19.32 ms`**, RPO=0 (`1.776/1.776`) | P50 **`0.46 ms` (`458 µs`)** vs `33.34 ms` (**`72.8x`**); **`0` `5xx`**, **RTO `6.69 ms`**, RPO=0 (`2.341/2.341`), `1.935` S3 async | ✅ |
+| **8. Compaction + PITR + Branch** | 200 WALs + `#149` PITR + Staging Clone | Restore `270.95 → 16.75 ms` (`16.2x`); PITR `149/149` `ok`; Branch `7.97 ms` (`prod` intacta) | Restore `133.01 → 8.03 ms` (**`16.6x`**); PITR `149/149` `ok`; Branch `1.56 ms` (`prod` SHA-256 intacto) | ✅ |
+| **9. RAG SIMD + Fila WAL** | 10k×384D AVX2+FMA + 5k jobs `kill -9` | RAG P50 `215 µs` (`23.2x`, Recall `1.000`); Fila `4.980/4.980` + `20` DLQ (`0` perdidos/duplicados) | RAG P50 **`79 µs`** (**`31.1x`**, Recall `1.000`); Fila `4.980/4.980` + `20` DLQ (`128` leases em voo recuperados, `0` perdidos/duplicados) | ✅ |
+| **10. Pingora + Rate Limit** | `pingora 0.8.1` + 100k domínios + Swap | `19.38 MB` RSS, `+170 µs` P50; `126.154` `429` no abusivo, `944` `200 OK`, **`0` `5xx`** | `20.99 MB` RSS, **`+63 µs` P50**; `260.440` `429` no abusivo, `944` `200 OK` (`472` A / `472` B), **`0` `5xx`** | ✅ |
+
+> **Verificação Completa:** `cargo test --release -- --test-threads=1` passou **10/10** testes localmente no MinIO S3 real (`95.18s`), localmente no `LocalFileSystem` fallback (`91.63s`) e no GitHub Actions CI com MinIO S3 real (`48371091438`), com zero warnings de compilação.
 
 ---
 
