@@ -166,14 +166,34 @@ Bateria completa de **6 Provas de Conceito (PoCs)** em **Rust** (compiladas e me
 
 ---
 
+## 2.1 Resultados Validados no GitHub Actions CI (`ubuntu-latest` · 4 vCPUs AMD EPYC 7763 + MinIO S3)
+
+A mesma suíte (`cargo test --release` + `poc_runner --all` em `--release`) foi executada automaticamente no GitHub Actions ([Run `#48359553493`](https://github.com/caiopieri/sqlite-edge-dataplane-poc/actions/runs/48359553493), **verde em 3m44s**) contra um container **MinIO S3 real** com `PutMode::Create`:
+
+- **Hardware do Runner CI:** `Linux 7.0.0-1020-azure` · `AMD EPYC 7763 64-Core Processor` (**4 vCPUs**) · `16 GiB RAM` (`MemTotal: 16.366.632 kB`) · `rustc 1.100.1` · `ulimit -n = 65536` · `PKU/OSPKE`: também mascarado pelo hypervisor Azure (`none`).
+
+| Etapa / Métrica Chave | DevBox Local (2 vCPUs Xeon) | GitHub Actions CI (4 vCPUs EPYC 7763) | Observação Técnica |
+| :--- | :--- | :--- | :--- |
+| **E1 · 1.000 DBs (Pool LRU 64)** | `51,2 writes/s` · `+8,48 MB` | **`655,7 writes/s`** · `+8,45 MB` (`205` FDs) | I/O de reabertura `12,8x` mais rápido no NVMe Azure |
+| **E1 · Hot Tenant Sem Fila vs Actor 2ms** | `93,70%` busy → **`0%`** (`4.071,6 w/s`) | `98,05%` busy → **`0%`** (**`4.813,4 w/s`**, P99 `3,40 ms`) | Em 4 cores, contenção sem fila piora; Group Commit mantém `0` busy |
+| **E1 · WAL Bloat após timeout+truncate** | `8,57 MB` → **`0 B`** | `8,57 MB` → **`0 B`** | Consistente (`SQLITE_INTERRUPT` + close + truncate) |
+| **E2 · WAL `zstd` + `ChaCha20` + S3 PUT** | `127,59x` · `51,8 MB/s` · PUT P50 `9,05 ms` | `127,59x` · **`136,2 MB/s`** · PUT P50 **`1,44 ms`** | SHA-256 bit-a-bit `true` · `integrity_check = ok` |
+| **E3 · Control Plane 1M Leases** | `21,45 MB` · HB `9,41 ms` (`25,7x`) | `21,60 MB` · HB **`3,19 ms`** (**`46,77x`** vs `149,1 ms`) | `13,17x` menos RAM (`21,60 MB` vs `284,41 MB`) |
+| **E3 · Edge `arc-swap` vs `RwLock` (100k)** | `75,2 ns` vs `89,4 ns` (`1,19x`) | **`36,8 ns`** (P99 `151 ns`) vs `94,5 ns` (P99 `772 ns`) | **`2,57x` mean e `5,11x` P99** em 4 vCPUs |
+| **E4 · Failover `kill -9` (20 tenants)** | `1.625/1.625` 200 OK · **`0` 5xx** · RTO `1,28 s` | **`2.703/2.703` 200 OK · `0` 5xx** · RTO **`939 ms`** | **RTO sub-segundo**, **RPO = 0 (`2.703/2.703`)**, Split-Brain bloqueado |
+| **E5 · Thread-per-Core vs False-Sharing vs Mutex** | `729,0` vs `107,9` vs `23,5 M ops/s` (`31,0x`) | **`1.818,4`** vs `66,7` vs `39,4 M ops/s` (**`46,18x`**) | Em 4 cores, *false-sharing* caiu de `107,9` → **`66,7 M ops/s`** (`27,25x` pior que `AlignedShard 64B`) |
+| **E6 · Scheduler 3 Pools (`15.440` reqs)** | `0` 5xx · `$1,1628` (`-22,5%` / `-49,8%`) | `0` 5xx · **`$1,1628`** (`-22,5%` / `-49,8%`) | Metering `10/10` registros válidos (`metering.jsonl`) |
+
+---
+
 ## 3. Pontos Fracos e Gargalos Reais Encontrados
 
 Relato honesto dos limites reais observados durante a execução:
-1. **Thrashing no Pool LRU sob varredura uniforme (Etapa 1):** ao fazer `2.000` escritas distribuídas uniformemente entre `1.000` bancos com pool de `64` conexões, ocorreram `2.933` evicções (`open`/`close` + re-leitura de `-shm`/`-wal`), derrubando o throughput para `51,23 writes/s` (cerca de 19 ms por reabertura em overlayfs). Em produção, o tamanho do pool LRU precisa acompanhar o *working set* ativo (com aumento de `RLIMIT_NOFILE`) ou usar *sharding* por localização de tenants quentes.
-2. **Latência síncrona do S3 no caminho crítico para RPO = 0 (Etapa 4):** exigir `PutMode::Create` confirmado no MinIO antes de responder `HTTP 200` elevou a latência P50 normal de escrita de `3,80 ms` (Group Commit local) para `27,97 ms` (P99 `73,66 ms`). O Group Commit amortiza o custo por lote, mas há um trade-off direto entre RPO = 0 estrito e latência de escrita.
-3. **Pico de RTO e janela de failover (`~1,28 s` a `1,38 s` na Etapa 4):** somando `lease_ttl_ms = 600` (`499 ms` até detecção) + restauração paralela de 10 DBs direto do MinIO + envio do barrier de fencing (`1.314 ms`), requisições em voo atingiram pico de `1,38 s`. Com milhares de tenants por nó, a restauração teria que ser *lazy / on-demand* por tenant prioritário em vez de *eager* em lote.
-4. **Custo de clone no `ArcSwap` e ganho modesto em 2 vCPUs (Etapa 3):** em lookups puros, `ArcSwap` foi apenas `1,19x` mais rápido que `RwLock` (P99 até próximo por contenção na 2ª vCPU do `writer` durante os swaps), já que clonar um `FxHashMap` de 100k entradas no escritor cria pressão de alocação em alta taxa de churn de rotas; particionamento por *shard* ou estruturas persistentes reduziria esse custo.
-5. **`PKU/OSPKE` mascarado por hypervisors e `VmHWM` global no Metering (Etapas 5 e 6):** na VM DevBox, `pku/ospke` não estão expostos aos guests, impedindo a execução de `WRPKRU` nesse ambiente (resolvido com `mlock`+`zeroize`). Além disso, `mem_peak_mb = 349,61 MB` em `metering.jsonl` refletiu o `VmHWM` do processo único após o benchmark de 1M de leases da Etapa 3 (`HashMap` tradicional); em produção, o metering deve ser isolado por processo/cgroup de tenant.
+1. **Thrashing no Pool LRU sob varredura uniforme (Etapa 1):** ao fazer `2.000` escritas distribuídas uniformemente entre `1.000` bancos com pool de `64` conexões, ocorreram `2.933` evicções (`open`/`close` + re-leitura de `-shm`/`-wal`), derrubando o throughput para `51,23 writes/s` na DevBox em overlayfs (`655,7 writes/s` no CI). Em produção, o tamanho do pool LRU precisa acompanhar o *working set* ativo (com aumento de `RLIMIT_NOFILE`) ou usar *sharding* por localização de tenants quentes.
+2. **Latência síncrona do S3 no caminho crítico para RPO = 0 (Etapa 4):** exigir `PutMode::Create` confirmado no MinIO antes de responder `HTTP 200` elevou a latência P50 normal de escrita de `3,80 ms` (Group Commit local) para `27,97 ms` na DevBox (`6,30 ms` no CI, P99 `24,42 ms`). O Group Commit amortiza o custo por lote, mas há um trade-off direto entre RPO = 0 estrito e latência de escrita.
+3. **Pico de RTO e janela de failover (`~939 ms` no CI / `~1,28 s` local na Etapa 4):** somando `lease_ttl_ms = 600` (`499–624 ms` até detecção) + restauração paralela de 10 DBs direto do MinIO + envio do barrier de fencing (`947–1.314 ms`), requisições em voo atingiram pico de `0,99–1,38 s`. Com milhares de tenants por nó, a restauração teria que ser *lazy / on-demand* por tenant prioritário em vez de *eager* em lote.
+4. **Custo de clone no `ArcSwap` e dependência de núcleos (Etapa 3):** em 2 vCPUs o `ArcSwap` foi apenas `1,19x` mais rápido que `RwLock` na média devido à disputa da 2ª vCPU pelo escritor, mas escalou para **`2,57x` na média e `5,11x` no P99 (`151 ns` vs `772 ns`)** em 4 vCPUs. Ainda assim, clonar um `FxHashMap` de 100k entradas no escritor cria pressão de alocação em alta taxa de churn de rotas; particionamento por *shard* reduziria esse custo.
+5. **`PKU/OSPKE` mascarado por hypervisors e `VmHWM` global no Metering (Etapas 5 e 6):** tanto na DevBox quanto na VM Azure do GitHub Actions, `pku/ospke` não estão expostos aos guests, impedindo `WRPKRU` nesses ambientes virtualizados (exigindo instâncias bare-metal ou com PKU passthrough para a proteção em hardware, enquanto `mlock`+`zeroize` cobre VMs padrão). Além disso, `mem_peak_mb` em `metering.jsonl` refletiu o `VmHWM` do processo único após o benchmark de 1M de leases da Etapa 3; em produção, o metering deve ser isolado por cgroup/processo de tenant.
 6. **Disponibilidade de imagens MinIO e `Draining` em 60s:** a imagem oficial `minio/minio` no Docker Hub retornou *pull access denied*, exigindo uso de `cgr.dev/chainguard/minio:latest` (`RELEASE.2026-12-07`); na Etapa 6, como a queda para `60 req/s` durou um único degrau abaixo da capacidade do Pool 1, o Pool 2 zerou suas requisições em voo antes da transição para `Draining` (`in_flight_drained = 0`, embora as 3 instâncias tenham passado pelo ciclo completo de cooldown e drain).
 
 ---
