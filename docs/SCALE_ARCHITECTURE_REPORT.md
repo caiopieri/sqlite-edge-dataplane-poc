@@ -49,8 +49,25 @@ Antes de simular qualquer curva de escala, [`run_empirical_saturation_probe`](..
 | `32` | `15.783` | `7.892` | `0.180` | `8.575` | `14.079` | Platô máximo (`P99 13×`) |
 | `64` | `15.478` | `7.739` | `0.204` | `16.959` | `25.855` | Queda de vazão + explosão de tail |
 
-### GitHub Actions CI (`AMD EPYC 4 vCPUs`)
-- *Aguardando calibração automática da execução CI da Etapa 12 (`poc-ci-results`).*
+### Hardware 2 — GitHub Actions CI (`AMD EPYC 7763`, `4 vCPUs`, `16 GB RAM`, [Run #48463286444](https://github.com/caiopieri/sqlite-edge-dataplane-poc/actions/runs/48463286444))
+
+- **Joelho Empírico Medido:** **`16` threads concorrentes** → **`28.694 QPS` (`7.173,5 QPS/vCPU`)** | **Pico Bruto:** `29.043 QPS` (`32 threads`) | **Capacidade Líquida Calibrada (55%):** **`3.945,4 req/s por vCPU`** (`+25,2%` eficiência por vCPU vs DevBox).
+
+| Threads | Throughput Real (`QPS`) | `QPS / vCPU` | P50 (`ms`) | P95 (`ms`) | P99 (`ms`) | Regime Observado |
+|---:|---:|---:|---:|---:|---:| :--- |
+| `1` | `6.506` | `1.627` | `0.036` | `0.633` | `0.647` | Subutilizado (single thread) |
+| `2` | `11.290` | `2.822` | `0.048` | `0.659` | `1.192` | Escala limpa (`1,74×`) |
+| `4` | `20.253` | `5.063` | `0.038` | `0.729` | `1.270` | 4 vCPUs ativos (`3,11×`) |
+| `8` | `25.756` | `6.439` | `0.178` | `0.930` | `1.460` | Escalando para platô |
+| **`16`** | **`28.694`** | **`7.173`** | **`0.479`** | **`1.377`** | **`1.902`** | **Joelho Ideal (`3945.4 req/s/vCPU` @ 55%)** |
+| `32` | `29.043` | `7.261` | `1.033` | `2.333` | `3.073` | Platô máximo (`P99 4,75×`) |
+| `64` | `28.017` | `7.004` | `2.147` | `4.695` | `6.363` | Queda de vazão + aumento de tail |
+
+- **Comparação Rápida DevBox vs. CI EPYC nos Cenários 1–10:**
+  - **Caos 24h (Cenário 5, pico `572.788 RPS`, `5.927B reqs/dia`):** `$50.21/dia` híbrido vs `$66.40/dia` estático (**`-24,39%`**), `-99,76%` vs Serverless (`$20.747,76`), Pool 2 drenado a **`0`** workers.
+  - **Saturação Núcleo 1 (Cenário 3):** satura em **`280.398 RPS`** (`453.206` tenants, `T5-MaxCell`) → **Núcleo 2 nasce menor em `T4-Large`**.
+  - **Escala 5M (Cenário 8):** `10x T3-Medium` (`30` máq.) por **`$7.028,28/mês`** (**`$1.41/1k clientes`**, `$0.0068/1M reqs`, `-93,07%` vs AWS RDS, `-99,81%` vs Serverless).
+  - **Roll-up PostgreSQL + SQLite (Cenário 10):** **`40,40M eventos/s`** (`24,75 ns/ev`), flush SQLite WAL **`9,86 ms`**, **`$78,00/mês` PG HA (`1,10%` da fatura 5M)**, `0` `5xx` em queda de 30 min e `0` cobranças duplicadas.
 
 ---
 
@@ -164,24 +181,24 @@ CREATE TABLE invoices (id BIGSERIAL PRIMARY KEY, org_id BIGINT NOT NULL, period_
 
 ### Benchmark Real Medido & Simulação de Queda de 30 Minutos do PostgreSQL (`RollupOutageDrill`)
 
-| Métrica Medida em Rust (`--release`) | Valor Real DevBox (`2 vCPU`) | O que Comprova na Prática |
-| :--- | :---: | :--- |
-| **Agregação em RAM (`500.000` eventos → `10.000` tenants)** | **`28,73M eventos/s`** (`34,8 ns/evento`, `50,0×` janela única) | Telemetria de billing consome `<0,5%` de CPU no nó do Data Plane. |
-| **Flush transacional p/ Spool SQLite WAL (`10.000` linhas)** | **`15,88 ms`** em SSD/NVMe | Persistência local segura em `node_metering_spool.db` sem tocar no PostgreSQL. |
-| **Queda Simulada de 30 min do Postgres (`6` janelas)** | **`0` erros `5xx`** no Data Plane · **`RPO = 0`** | Pingora continua roteando pelo `ArcSwap` em RAM; Data Plane nunca para se o PG cair. |
-| **Double-Replay Idempotente (`20.000` linhas enviadas 2×)** | **`0` cobranças duplicadas** (`INSERT OR IGNORE`) | A chave única `(tenant_id, window_id)` impede bit-a-bit cobrança em dobro no retorno do PG. |
+| Métrica Medida em Rust (`--release`) | DevBox (`2 vCPU` Xeon) | GitHub CI (`4 vCPU` AMD EPYC) | O que Comprova na Prática |
+| :--- | :---: | :---: | :--- |
+| **Agregação em RAM (`500.000` eventos → `10.000` tenants)** | **`28,73M ev/s`** (`34,8 ns/ev`) | **`40,40M ev/s`** (`24,75 ns/ev`) | Telemetria de billing consome `<0,5%` de CPU no nó do Data Plane (`50,0×` compressão na janela única). |
+| **Flush transacional p/ Spool SQLite WAL (`10.000` linhas)** | **`15,88 ms`** | **`9,86 ms`** | Persistência local segura em `node_metering_spool.db` sem tocar no PostgreSQL. |
+| **Queda Simulada de 30 min do Postgres (`6` janelas)** | **`0` erros `5xx` · `RPO = 0`** | **`0` erros `5xx` · `RPO = 0`** | Pingora continua roteando pelo `ArcSwap` em RAM; Data Plane nunca para se o PG cair. |
+| **Double-Replay Idempotente (`20.000` linhas enviadas 2×)** | **`0` cobranças duplicadas** | **`0` cobranças duplicadas** | A chave única `(tenant_id, window_id)` impede bit-a-bit cobrança em dobro no retorno do PG (`INSERT OR IGNORE`). |
 
 ### Matriz de Custo & Redução de Escrita (`PostgreSQL HA + SQLite Data Plane`, `100 → 5.000.000` Clientes)
 
-| Clientes | RPS Data Plane | PG Naive Hot-Path (`TPS` / `$/mês`) | PG Híbrido (`TPS`) | Redução Escrita | Tier PG HA Recomendado | Self-Hosted HA (`Patroni+WAL-G`) | Managed HA (`RDS/Neon`) | `% da Fatura Total` | Economia vs Naive PG |
+| Clientes | RPS Data Plane | PG Naive Hot-Path (`TPS` / `$/mês`) | PG Híbrido (`TPS`) | Redução Escrita | Tier PG HA Recomendado | Self-Hosted HA (`Patroni+WAL-G`) | Managed HA (`RDS/Neon`) | `% da Fatura (DevBox / CI)` | Economia vs Naive PG |
 |---:|---:|---:|---:|---:|---|---:|---:|---:|---:|
-| `100` | `8` | `16` (`$282.03`) | `2.6` | **`6x`** | `2x 2vCPU/4GB HA` | **`$11.00/mês`** *(ou SQLite até 1k)* | `$19.00` | `39.79%` | **`-96.10%`** |
-| `1.000` | `80` | `160` (`$282.34`) | `2.6` | **`62x`** | `2x 2vCPU/4GB HA` | **`$11.00/mês`** | `$19.00` | `38.33%` | **`-96.10%`** |
-| `10.000` | `800` | `1.600` (`$562.85`) | `2.6` | **`613x`** | `2x 2vCPU/4GB HA` | **`$11.00/mês`** | `$19.00` | `28.03%` | **`-98.05%`** |
-| `100.000` | `8.000` | `16.000` (`$5.587.10`) | `8.7` | **`1.843x`** | `2x 2vCPU/4GB HA` | **`$11.00/mês`** | `$45.00` | `6.89%` | **`-99.80%`** |
-| `500.000` | `40.000` | `80.000` (`$27.917.10`) | `41.0` | **`1.951x`** | `2x 4vCPU/16GB HA` | **`$21.00/mês`** | `$140.00` | `2.56%` | **`-99.92%`** |
-| **`1.000.000`** | `80.000` | `160.000` (`$55.829.60`) | `82.0` | **`1.951x`** | `2x 4vCPU/16GB HA` | **`$21.00/mês`** | `$140.00` | **`1.30%`** | **`-99.96%`** |
-| **`2.500.000`** | `200.000` | `400.000` (`$139.567.10`) | `205.0` | **`1.951x`** | `2x 8vCPU/32GB HA` | **`$40.00/mês`** | `$240.00` | **`0.99%`** | **`-99.97%`** |
-| **`5.000.000`** | `400.000` | `800.000` (`$279.129.60`) | `410.0` | **`1.951x`** | `2x 8vCPU/32GB HA + 1 RO` | **`$78.00/mês`** | `$360.00` | **`0.97%`** | **`-99.97%`** |
+| `100` | `8` | `16` (`$282.03`) | `2.6` | **`6x`** | `2x 2vCPU/4GB HA` | **`$11.00/mês`** *(ou SQLite até 1k)* | `$19.00` | `39.79% / 39.79%` | **`-96.10%`** |
+| `1.000` | `80` | `160` (`$282.34`) | `2.6` | **`62x`** | `2x 2vCPU/4GB HA` | **`$11.00/mês`** | `$19.00` | `38.33% / 38.33%` | **`-96.10%`** |
+| `10.000` | `800` | `1.600` (`$562.85`) | `2.6` | **`613x`** | `2x 2vCPU/4GB HA` | **`$11.00/mês`** | `$19.00` | `28.03% / 28.03%` | **`-98.05%`** |
+| `100.000` | `8.000` | `16.000` (`$5.587.10`) | `8.7` | **`1.843x`** | `2x 2vCPU/4GB HA` | **`$11.00/mês`** | `$45.00` | `6.89% / 6.89%` | **`-99.80%`** |
+| `500.000` | `40.000` | `80.000` (`$27.917.10`) | `41.0` | **`1.951x`** | `2x 4vCPU/16GB HA` | **`$21.00/mês`** | `$140.00` | `2.56% / 2.90%` | **`-99.92%`** |
+| **`1.000.000`** | `80.000` | `160.000` (`$55.829.60`) | `82.0` | **`1.951x`** | `2x 4vCPU/16GB HA` | **`$21.00/mês`** | `$140.00` | **`1.30% / 1.47%`** | **`-99.96%`** |
+| **`2.500.000`** | `200.000` | `400.000` (`$139.567.10`) | `205.0` | **`1.951x`** | `2x 8vCPU/32GB HA` | **`$40.00/mês`** | `$240.00` | **`0.99% / 1.13%`** | **`-99.97%`** |
+| **`5.000.000`** | `400.000` | `800.000` (`$279.129.60`) | `410.0` | **`1.951x`** | `2x 8vCPU/32GB HA + 1 RO` | **`$78.00/mês`** | `$360.00` | **`0.97% / 1.10%`** | **`-99.97%`** |
 
-> **Conclusão de Engenharia:** Em **5.000.000 de clientes (`400k RPS`)**, o cluster PostgreSQL HA inteiro de Billing + Catálogo + Ledger custa **`$78,00/mês`** (`0,97%` da conta total de `$8.046,74/mês`), reduz em **`1.951x`** as transações no banco central, e nunca derruba uma única requisição do Data Plane caso precise reiniciar ou passe por manutenção.
+> **Conclusão de Engenharia:** Em **5.000.000 de clientes (`400k RPS`)**, o cluster PostgreSQL HA inteiro de Billing + Catálogo + Ledger custa **`$78,00/mês`** (`0,97%` da conta DevBox de `$8.046,74/mês` e `1,10%` da conta CI AMD EPYC de `$7.106,28/mês`), reduz em **`1.951x`** as transações no banco central, e nunca derruba uma única requisição do Data Plane caso precise reiniciar ou passe por manutenção.
