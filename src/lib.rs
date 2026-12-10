@@ -1,6 +1,7 @@
 pub mod metrics;
 pub mod stage10_pingora;
 pub mod stage11_shared_immutable;
+pub mod stage12_cell_scale_sim;
 pub mod stage1_dataplane;
 pub mod stage2_wal_rep;
 pub mod stage3_cp_edge;

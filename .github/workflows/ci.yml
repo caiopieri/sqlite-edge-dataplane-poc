@@ -1,4 +1,4 @@
-name: Rust PoC Suite (Stages 1-11 + S3/MinIO)
+name: Rust PoC Suite (Stages 1-12 + S3/MinIO)
 
 on:
   workflow_dispatch:
@@ -64,7 +64,7 @@ jobs:
       - name: Run cargo test --release
         run: cargo test --release -- --nocapture --test-threads=1
 
-      - name: Run complete 11-stage PoC benchmark suite (--release)
+      - name: Run complete 12-stage PoC benchmark suite (--release)
         run: |
           if [ "${{ steps.s3.outputs.s3_ok }}" = "true" ]; then
             ./target/release/poc_runner --all \

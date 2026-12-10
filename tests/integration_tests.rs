@@ -271,3 +271,105 @@ async fn test_stage11_shared_immutable_dataset_arcswap_and_parquet() {
         pq.parquet_file_bytes
     );
 }
+
+#[test]
+fn test_stage12_empirical_saturation_adaptive_cells_and_scenarios() {
+    use sqlite_edge_dataplane_poc::stage12_cell_scale_sim::run_stage12;
+
+    let tmp = TempDir::new().unwrap();
+    let rep = run_stage12(tmp.path()).unwrap();
+
+    // Scenario 0: Empirical saturation probe
+    assert!(rep.empirical_probe.saturation_knee_concurrency > 0);
+    assert!(rep.empirical_probe.calibrated_mixed_rps_per_vcpu > 0.0);
+    assert!(!rep.empirical_probe.steps.is_empty());
+
+    // Scenario 1: Day 0 Bootstrap (zero idle compute waste)
+    assert!(rep.scenario1_bootstrap.total_monthly_usd < 25.0);
+    assert_eq!(rep.scenario1_bootstrap.errors_5xx, 0);
+
+    // Scenario 2: Vertical Adaptive Scaling
+    assert!(!rep.scenario2_vertical_growth.upgrades.is_empty());
+    assert!(rep.scenario2_vertical_growth.savings_vs_static_pct > 0.0);
+    assert_eq!(rep.scenario2_vertical_growth.errors_5xx, 0);
+
+    // Scenario 3: Cell 1 saturation -> spawn Cell 2 small (never T5-MaxCell)
+    assert!(rep.scenario3_cell1_saturation.cell1_saturation_rps > 0.0);
+    assert_ne!(
+        rep.scenario3_cell1_saturation.cell2_spawned_initial_tier,
+        "T5-MaxCell"
+    );
+    assert!(rep.scenario3_cell1_saturation.peak_active_cells >= 2);
+    assert_eq!(rep.scenario3_cell1_saturation.errors_5xx, 0);
+
+    // Scenario 4: Live Cell Split + Vertical Scale-Down with hysteresis
+    assert!(rep.scenario4_cell_split.tenants_migrated_live > 0);
+    assert!(!rep.scenario4_cell_split.cell2_scaled_down_tier.is_empty());
+    assert_eq!(rep.scenario4_cell_split.rpo_lost_writes, 0);
+    assert_eq!(rep.scenario4_cell_split.errors_5xx, 0);
+
+    // Scenario 5: 24h Random Spikes + 3-Pool Absorption + Clean Drain
+    assert!(rep.scenario5_random_spikes_24h.random_spikes_injected >= 6);
+    assert_eq!(rep.scenario5_random_spikes_24h.errors_5xx, 0);
+    assert_eq!(
+        rep.scenario5_random_spikes_24h.pool2_final_workers_after_drain,
+        0
+    );
+    assert!(rep.scenario5_random_spikes_24h.savings_vs_static_peak_pct > 0.0);
+    assert!(rep.scenario5_random_spikes_24h.savings_vs_serverless_pct > 0.0);
+
+    // Scenario 6: Pingora 429 Anti-DDoS / Noisy Neighbor
+    assert!(rep.scenario6_ddos_mitigation.pingora_block_rate_pct > 95.0);
+    assert_eq!(rep.scenario6_ddos_mitigation.legitimate_err_5xx, 0);
+
+    // Scenario 7: AZ kill -9 during 5x Spike (N-1 Safe Quorum)
+    assert!(rep.scenario7_az_kill_spike.hot_standby_rto_ms < 50.0);
+    assert_eq!(rep.scenario7_az_kill_spike.rpo_lost_keys, 0);
+    assert_eq!(rep.scenario7_az_kill_spike.errors_5xx, 0);
+
+    // Scenario 8: 0 -> 5M tenant curve
+    assert_eq!(rep.scenario8_scale_curve_5m.last().unwrap().tenants, 5_000_000);
+
+    // Scenario 9: Unified 1M workload mix savings
+    assert!(rep.scenario9_unified_1m_mix.total_savings_pct > 0.0);
+
+    // Scenario 10: Hybrid Zero-Hot-Path PostgreSQL Control Plane + SQLite Data Plane
+    assert_eq!(
+        rep.scenario10_postgres_control_plane.hot_path_pg_queries_per_req,
+        0
+    );
+    assert_eq!(
+        rep.scenario10_postgres_control_plane
+            .rollup_outage_drill
+            .dataplane_5xx_during_pg_outage,
+        0
+    );
+    assert_eq!(
+        rep.scenario10_postgres_control_plane
+            .rollup_outage_drill
+            .duplicate_charges_on_double_replay,
+        0
+    );
+    assert_eq!(
+        rep.scenario10_postgres_control_plane
+            .rollup_outage_drill
+            .billing_rpo_lost_events,
+        0
+    );
+    assert!(
+        rep.scenario10_postgres_control_plane
+            .milestones
+            .last()
+            .unwrap()
+            .pg_share_of_total_bill_pct
+            < 5.0
+    );
+    assert!(
+        rep.scenario10_postgres_control_plane
+            .milestones
+            .last()
+            .unwrap()
+            .savings_vs_naive_pg_pct
+            > 95.0
+    );
+}

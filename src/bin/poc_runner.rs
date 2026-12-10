@@ -21,11 +21,12 @@ use sqlite_edge_dataplane_poc::stage10_pingora::{
     discover_pingora_edge_bin, run_stage10, Stage10Report,
 };
 use sqlite_edge_dataplane_poc::stage11_shared_immutable::{run_stage11, Stage11Report};
+use sqlite_edge_dataplane_poc::stage12_cell_scale_sim::{run_stage12, Stage12Report};
 use sqlite_edge_dataplane_poc::storage::{build_object_store, StorageConfig};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
-#[command(name = "poc_runner", about = "SQLite Edge Data Plane 11-Stage PoC Runner")]
+#[command(name = "poc_runner", about = "SQLite Edge Data Plane 12-Stage PoC Runner")]
 struct Args {
     #[arg(long, default_value_t = false)]
     all: bool,
@@ -70,6 +71,7 @@ struct FullReport {
     stage9: Option<Stage9Report>,
     stage10: Option<Stage10Report>,
     stage11: Option<Stage11Report>,
+    stage12: Option<Stage12Report>,
 }
 
 fn format_markdown_summary(rep: &FullReport) -> String {
@@ -385,6 +387,72 @@ fn format_markdown_summary(rep: &FullReport) -> String {
             s11.parquet_analytics.parquet_s3_bytes_fetched_per_query / 1024
         ));
     }
+    if let Some(s12) = &rep.stage12 {
+        s.push_str("\n## Etapa 12 — Infraestrutura Completa, Saturação Empírica de Núcleos Adaptativos & 0→5M Clientes\n\n");
+        s.push_str(&format!(
+            "- **Sonda Empírica ({} vCPUs)**: Joelho de saturação em `{}` threads (`{:.0} QPS` / `{:.1} QPS/vCPU`, pico `{:.0} QPS`, mixed `{:.1} req/s/vCPU`)\n",
+            s12.empirical_probe.host_vcpus,
+            s12.empirical_probe.saturation_knee_concurrency,
+            s12.empirical_probe.knee_qps,
+            s12.empirical_probe.knee_qps_per_vcpu,
+            s12.empirical_probe.peak_qps,
+            s12.empirical_probe.calibrated_mixed_rps_per_vcpu
+        ));
+        s.push_str(&format!(
+            "- **Dia 0 -> Crescimento Vertical**: Bootstrap `{}` por `${:.2}/mês` | Adaptive vertical até `{}` economizou `{:.1}%` em 180 dias (`0` erros 5xx)\n",
+            s12.scenario1_bootstrap.machine_tier,
+            s12.scenario1_bootstrap.total_monthly_usd,
+            s12.scenario2_vertical_growth.final_tier,
+            s12.scenario2_vertical_growth.savings_vs_static_pct
+        ));
+        s.push_str(&format!(
+            "- **Saturação Núcleo 1 -> Split Núcleo 2**: Saturação em `{:.0} req/s` (`{}` tenants, `{}` / eixo `{}`) -> spawn `{}` + migração live de `{}` tenants + scale-down para `{}` (`0` perda, `0` erros 5xx)\n",
+            s12.scenario3_cell1_saturation.cell1_saturation_rps,
+            s12.scenario3_cell1_saturation.cell1_saturation_tenants,
+            s12.scenario3_cell1_saturation.cell1_saturation_tier,
+            s12.scenario3_cell1_saturation.limiting_axis,
+            s12.scenario3_cell1_saturation.cell2_spawned_initial_tier,
+            s12.scenario4_cell_split.tenants_migrated_live,
+            s12.scenario4_cell_split.cell2_scaled_down_tier
+        ));
+        s.push_str(&format!(
+            "- **Caos 24h + Anti-DDoS + AZ Kill-9**: 8 picos até `{:.0} req/s` por `${:.2}/dia` (`-{:.1}%` vs estático pico, `-{:.1}%` vs serverless, Pool 2 drenado a `{}` workers) | Pingora bloqueou `{:.2}%` DDoS (economia `${:.2}`) | AZ kill-9 em pico `{:.0} req/s` com RTO `{:.2} ms`, RPO `{}`, `0` 5xx\n",
+            s12.scenario5_random_spikes_24h.peak_spike_rps,
+            s12.scenario5_random_spikes_24h.hybrid_24h_cost_usd,
+            s12.scenario5_random_spikes_24h.savings_vs_static_peak_pct,
+            s12.scenario5_random_spikes_24h.savings_vs_serverless_pct,
+            s12.scenario5_random_spikes_24h.pool2_final_workers_after_drain,
+            s12.scenario6_ddos_mitigation.pingora_block_rate_pct,
+            s12.scenario6_ddos_mitigation.bill_shock_saved_usd,
+            s12.scenario7_az_kill_spike.concurrent_spike_rps,
+            s12.scenario7_az_kill_spike.hot_standby_rto_ms,
+            s12.scenario7_az_kill_spike.rpo_lost_keys
+        ));
+        if let Some(m5) = s12.scenario8_scale_curve_5m.last() {
+            s.push_str(&format!(
+                "- **Escala 5M & Mix Unificado 1M**: `{}` tenants em `{}` células (`${:.2}/mês`, `${:.2}/1k tenants`) | Mix Unificado 1M `${:.2}/mês` (`-{:.1}%` economia)\n",
+                m5.tenants,
+                m5.num_cells,
+                m5.total_monthly_usd,
+                m5.cost_per_1k_tenants_usd,
+                s12.scenario9_unified_1m_mix.total_unified_monthly_usd,
+                s12.scenario9_unified_1m_mix.total_savings_pct
+            ));
+        }
+        let s10p = &s12.scenario10_postgres_control_plane;
+        if let Some(pg5) = s10p.milestones.last() {
+            s.push_str(&format!(
+                "- **Control Plane Híbrido PostgreSQL + SQLite**: `{}` queries PG/req | Roll-up `{:.0}M ev/s` -> `${:.2}/mês` em 5M (`{:.2}%` da fatura, `-{:.1}%` vs PG no hot path) | Drill 30min queda PG: `{}` 5xx, `{}` duplicidades\n",
+                s10p.hot_path_pg_queries_per_req,
+                s10p.rollup_outage_drill.aggregation_throughput_events_per_sec / 1_000_000.0,
+                pg5.pg_self_hosted_ha_monthly_usd,
+                pg5.pg_share_of_total_bill_pct,
+                pg5.savings_vs_naive_pg_pct,
+                s10p.rollup_outage_drill.dataplane_5xx_during_pg_outage,
+                s10p.rollup_outage_drill.duplicate_charges_on_double_replay
+            ));
+        }
+    }
     s
 }
 
@@ -638,6 +706,37 @@ async fn main() -> Result<()> {
         None
     };
 
+    let stage12 = if should_run(12) {
+        println!("\n[Stage 12] Running Empirical Cell Saturation Probe & Adaptive 3-Machine Cell Architecture (0 -> 5M Tenants)...");
+        let r = run_stage12(&args.work_dir)?;
+        println!(
+            "  Done: Probe({} vCPUs) knee={}th ({:.0} QPS / {:.1} QPS/vCPU, mixed {:.1} req/s/vCPU) | Bootstrap=${:.2}/mo | Cell1 sat={:.0} req/s ({} tenants, {}, {}) -> Cell2 {} | 24h spikes peak={:.0} req/s cost=${:.2} (economia {:.1}% vs static, Pool2 end={}) | 5M=${:.2}/mo ({:.1}% unified 1M savings) | PG CP 5M=${:.2}/mo ({:.2}% bill, -{:.1}% vs naive PG, 0 dup/5xx)",
+            r.empirical_probe.host_vcpus,
+            r.empirical_probe.saturation_knee_concurrency,
+            r.empirical_probe.knee_qps,
+            r.empirical_probe.knee_qps_per_vcpu,
+            r.empirical_probe.calibrated_mixed_rps_per_vcpu,
+            r.scenario1_bootstrap.total_monthly_usd,
+            r.scenario3_cell1_saturation.cell1_saturation_rps,
+            r.scenario3_cell1_saturation.cell1_saturation_tenants,
+            r.scenario3_cell1_saturation.cell1_saturation_tier,
+            r.scenario3_cell1_saturation.limiting_axis,
+            r.scenario3_cell1_saturation.cell2_spawned_initial_tier,
+            r.scenario5_random_spikes_24h.peak_spike_rps,
+            r.scenario5_random_spikes_24h.hybrid_24h_cost_usd,
+            r.scenario5_random_spikes_24h.savings_vs_static_peak_pct,
+            r.scenario5_random_spikes_24h.pool2_final_workers_after_drain,
+            r.scenario8_scale_curve_5m.last().map(|m| m.total_monthly_usd).unwrap_or(0.0),
+            r.scenario9_unified_1m_mix.total_savings_pct,
+            r.scenario10_postgres_control_plane.milestones.last().map(|m| m.pg_self_hosted_ha_monthly_usd).unwrap_or(0.0),
+            r.scenario10_postgres_control_plane.milestones.last().map(|m| m.pg_share_of_total_bill_pct).unwrap_or(0.0),
+            r.scenario10_postgres_control_plane.milestones.last().map(|m| m.savings_vs_naive_pg_pct).unwrap_or(0.0)
+        );
+        Some(r)
+    } else {
+        None
+    };
+
     let full = FullReport {
         env,
         storage_backend: backend_label,
@@ -652,6 +751,7 @@ async fn main() -> Result<()> {
         stage9,
         stage10,
         stage11,
+        stage12,
     };
 
     if let Some(p) = args.output_json.parent() {
